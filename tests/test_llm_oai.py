@@ -8,6 +8,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
+import httpx
 import pytest
 from pydantic import BaseModel, SecretStr
 
@@ -20,6 +21,7 @@ from cidoc.llm.openai_compat import (
     PromptTruncatedError,
     StructuredMode,
     check_base_url,
+    default_timeout,
 )
 from cidoc.llm.pricing import Price
 from cidoc.llm.ratelimit import MAX_ATTEMPTS
@@ -465,3 +467,49 @@ def test_json_mode_lenient_model_accepts_long_evidence_without_a_retry(
     )
 
     assert len(server.received) == 1
+
+
+# --- request timeout -----------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("base_url", "timeout"),
+    [
+        ("http://localhost:11434/v1", 300.0),
+        ("http://127.0.0.1:11434/v1", 300.0),
+        ("http://[::1]:8000/v1", 300.0),
+        ("https://api.example.com/v1", 120.0),
+        ("http://192.168.1.20:11434/v1", 120.0),  # another machine on the LAN
+    ],
+)
+def test_default_timeout_is_longer_for_local_endpoints(base_url: str, timeout: float) -> None:
+    assert default_timeout(base_url) == timeout
+    assert OpenAICompatibleProvider("m", base_url, rpm=60).timeout_s == timeout
+
+
+def test_timeout_from_settings_overrides_the_default(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("CIDOC_OAI_BASE_URL", "http://localhost:11434/v1")
+    settings = Settings(github_token=SecretStr("test-github-token-value"))
+    default = create_provider(settings, "qwen2.5:7b", provider="oai")
+    assert isinstance(default, OpenAICompatibleProvider)
+    assert default.timeout_s == 300.0
+
+    monkeypatch.setenv("CIDOC_OAI_TIMEOUT", "900")
+    settings = Settings(github_token=SecretStr("test-github-token-value"))
+    configured = create_provider(settings, "qwen2.5:7b", provider="oai")
+    assert isinstance(configured, OpenAICompatibleProvider)
+    assert settings.cidoc_oai_timeout == 900.0
+    assert configured.timeout_s == 900.0
+
+
+def test_a_request_slower_than_the_timeout_is_a_transient_error() -> None:
+    def slow(request: httpx.Request) -> httpx.Response:
+        raise httpx.ReadTimeout("timed out", request=request)
+
+    client = httpx.Client(transport=httpx.MockTransport(slow))
+    provider = OpenAICompatibleProvider(
+        "m", "http://localhost:1/v1", rpm=6000, timeout_s=0.01, client=client, sleep=lambda s: None
+    )
+
+    with pytest.raises(LLMError, match="timed out"):
+        provider.generate_structured("s", "u", {"type": "object"})

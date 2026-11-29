@@ -28,7 +28,7 @@ def _oai(settings: Settings, model: str | None) -> OpenAICompatibleProvider:
         rpm=settings.cidoc_oai_rpm,
         api_key=settings.cidoc_oai_api_key,
         structured=settings.cidoc_oai_structured,
-        timeout_s=settings.cidoc_oai_timeout_s,
+        timeout_s=settings.cidoc_oai_timeout,
     )
 
 

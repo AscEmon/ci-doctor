@@ -50,7 +50,9 @@ class Settings(BaseSettings):
     cidoc_oai_rpm: PositiveInt = 60
     cidoc_oai_structured: Literal["auto", "json_schema", "json_object"] = "auto"
     """auto: json_schema, falling back to JSON mode if the endpoint rejects it."""
-    cidoc_oai_timeout_s: PositiveFloat = 300.0
+    cidoc_oai_timeout: PositiveFloat | None = None
+    """Seconds per request. Unset: 300 for localhost/127.0.0.1 (local models are slow on
+    long prompts), 120 for other hosts."""
 
     def price_for(self, model: str) -> Price | None:
         return self.cidoc_prices.get(model)

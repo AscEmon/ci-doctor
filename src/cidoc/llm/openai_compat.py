@@ -41,8 +41,10 @@ from cidoc.llm.ratelimit import RateLimiter, call_with_backoff
 
 StructuredMode = Literal["auto", "json_schema", "json_object"]
 STRUCTURED_MODES: tuple[str, ...] = ("auto", "json_schema", "json_object")
-DEFAULT_TIMEOUT_S = 300.0
-"""Local models on a laptop can take minutes for a long prompt."""
+LOCAL_TIMEOUT_S = 300.0
+"""Default for localhost: a local model on a laptop can take minutes for a long prompt."""
+HOSTED_TIMEOUT_S = 120.0
+"""Default for other hosts: a hosted endpoint that is silent this long has a problem."""
 ERROR_BODY_CHARS = 300
 SCHEMA_NAME = "response"
 
@@ -76,6 +78,12 @@ def check_base_url(base_url: str, has_key: bool) -> str:
             f" {parts.hostname}; use https (plain http is allowed only for localhost)"
         )
     return base_url.rstrip("/")
+
+
+def default_timeout(base_url: str) -> float:
+    """Request timeout when none is configured: longer for this machine (localhost)."""
+    host = urlsplit(base_url).hostname or ""
+    return LOCAL_TIMEOUT_S if _is_local(host) else HOSTED_TIMEOUT_S
 
 
 def _retry_after(response: httpx.Response) -> float | None:
@@ -141,7 +149,7 @@ class OpenAICompatibleProvider:
         rpm: int,
         api_key: SecretStr | None = None,
         structured: StructuredMode = "auto",
-        timeout_s: float = DEFAULT_TIMEOUT_S,
+        timeout_s: float | None = None,
         client: httpx.Client | None = None,
         clock: Callable[[], float] = time.monotonic,
         sleep: Callable[[float], None] = time.sleep,
@@ -152,7 +160,8 @@ class OpenAICompatibleProvider:
         key = api_key.get_secret_value() if api_key is not None else ""
         self._url = check_base_url(base_url, bool(key)) + "/chat/completions"
         headers = {"Authorization": f"Bearer {key}"} if key else {}
-        self._client = client or httpx.Client(timeout=timeout_s)
+        self._timeout_s = timeout_s if timeout_s is not None else default_timeout(base_url)
+        self._client = client or httpx.Client(timeout=self._timeout_s)
         self._headers = headers
         self._model = model
         self._json_schema = structured != "json_object"
@@ -165,6 +174,11 @@ class OpenAICompatibleProvider:
     @property
     def model(self) -> str:
         return self._model
+
+    @property
+    def timeout_s(self) -> float:
+        """Seconds to wait for one response (configured, or by host: default_timeout)."""
+        return self._timeout_s
 
     @property
     def uses_json_schema(self) -> bool:
