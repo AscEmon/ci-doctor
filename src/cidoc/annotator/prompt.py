@@ -2,7 +2,8 @@
 
 - System: ANNOTATOR_RULES (verbatim), then the FULL docs/LABELING_GUIDELINE.md read at
   runtime, so the model follows the same text human labelers do.
-- User: job metadata and the same failed-step focus view a human sees in `cidoc label`
+- User: the same job header a human sees (repo, workflow, event and branch, runner,
+  failed steps, url) and the same failed-step focus view a human sees in `cidoc label`
   (or the full view when no failed step is found), with stored-log line numbers, inside
   tags. Everything in the tags is untrusted data; look-alike tags in it are defused.
 - Never included: the human label, rule-based hints, analyzer predictions, fix_sha. The
@@ -22,7 +23,7 @@ from typing import Literal
 from cidoc.analyze.preprocess import estimate_tokens
 from cidoc.analyze.prompt import GUIDELINE_PATH, GuidelineError
 from cidoc.annotator.schema import ANNOTATION_SCHEMA
-from cidoc.labeling.session import Candidate
+from cidoc.labeling.session import Candidate, header_rows
 from cidoc.logview import NumberedLine, build_focus_view, build_view
 
 ANNOTATOR_RULES = """\
@@ -196,14 +197,8 @@ def build_excerpt(text: str, failed_steps: list[str], budget_tokens: int) -> Exc
 
 
 def render_metadata(c: Candidate) -> str:
-    rows = (
-        ("repo", c.repo),
-        ("workflow", f"{c.workflow_name} ({c.workflow_path})"),
-        ("event", c.event),
-        ("runner", c.runner_os or "unknown"),
-        ("failed steps", ", ".join(c.failed_steps) or "(none recorded)"),
-    )
-    return "\n".join(f"{name}: {value}" for name, value in rows)
+    """The same header rows the human sees in `cidoc label` (labeling.session.header_rows)."""
+    return "\n".join(f"{name}: {value}" for name, value in header_rows(c))
 
 
 @dataclass(frozen=True)

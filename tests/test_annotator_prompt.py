@@ -7,6 +7,7 @@ from typing import Any
 
 import pytest
 from pydantic import BaseModel, ValidationError
+from rich.console import Console
 
 from cidoc.analyze.preprocess import estimate_tokens
 from cidoc.analyze.prompt import GUIDELINE_PATH, GuidelineError
@@ -19,6 +20,7 @@ from cidoc.annotator.prompt import (
     build_annotator_prompt,
     build_excerpt,
     load_annotator_prompt,
+    render_metadata,
 )
 from cidoc.annotator.request import (
     InvalidAnnotationError,
@@ -27,7 +29,7 @@ from cidoc.annotator.request import (
 )
 from cidoc.annotator.schema import ANNOTATION_SCHEMA, ANNOTATOR_CATEGORIES, Annotation
 from cidoc.labeling.labels import CATEGORIES
-from cidoc.labeling.session import Candidate
+from cidoc.labeling.session import Candidate, header_rows, render_header
 from cidoc.llm.base import StructuredResponse, Usage
 from cidoc.llm.openai_compat import OpenAICompatibleProvider
 from cidoc.logview import build_focus_view
@@ -61,7 +63,7 @@ def candidate(**extra: Any) -> Candidate:
         "workflow_name": "CI",
         "workflow_path": ".github/workflows/ci.yml",
         "event": "pull_request",
-        "head_branch": "feature/secret-branch-name",
+        "head_branch": "feature/some-branch",
         "failed_steps": ["Run flutter build apk"],
         "runner_os": "Linux",
         "log_path": "logs/o__app/7.log.gz",
@@ -90,9 +92,9 @@ def test_user_message_has_metadata_and_the_human_focus_view() -> None:
 
     assert "repo: o/app" in item.user
     assert "workflow: CI (.github/workflows/ci.yml)" in item.user
-    assert "event: pull_request" in item.user
-    assert "runner: Linux" in item.user
+    assert "event: pull_request on feature/some-branch  runner: Linux" in item.user
     assert "failed steps: Run flutter build apk" in item.user
+    assert "url: https://github.com/o/app/actions/runs/70/job/7" in item.user
     focus = build_focus_view(LOG, ["Run flutter build apk"])
     assert item.excerpt.shown_lines == {n for block in focus.blocks for n, _ in block}
     assert item.excerpt.view == "focus"
@@ -101,13 +103,32 @@ def test_user_message_has_metadata_and_the_human_focus_view() -> None:
     assert "cleanup line" not in item.user
 
 
+def test_annotator_metadata_matches_the_human_header() -> None:
+    c = candidate()
+    console = Console(record=True, width=300, color_system=None)
+    render_header(console, c, 1, 1)
+    screen = [line.strip() for line in console.export_text().splitlines()[1:] if line.strip()]
+
+    metadata = render_metadata(c).splitlines()
+
+    assert metadata == [f"{name}: {value}" for name, value in header_rows(c)]
+    assert [m.split(": ", 1)[0] for m in metadata] == [
+        "repo",
+        "workflow",
+        "event",
+        "failed steps",
+        "url",
+    ]
+    assert [" ".join(m.split()) for m in metadata] == [" ".join(s.split()) for s in screen]
+
+
 def test_user_message_never_has_labels_hints_predictions_or_fix() -> None:
     item = build_annotator_prompt(GUIDELINE).build(candidate(), LOG)
 
     # A Candidate cannot carry them, so the prompt cannot leak them.
     names = {f.name for f in fields(Candidate)}
     assert not names & {"fix_sha", "category", "hint", "root_cause", "prediction", "label"}
-    for absent in ("hint", "fix_commit", "head_sha", "secret-branch-name", "suggested_fix"):
+    for absent in ("hint", "fix_commit", "head_sha", "suggested_fix"):
         assert absent not in item.user
 
 

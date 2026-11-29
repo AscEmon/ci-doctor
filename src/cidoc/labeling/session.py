@@ -179,16 +179,24 @@ def pick_stratified(
     return picked
 
 
-def render_header(console: Console, c: Candidate, index: int, total: int) -> None:
-    console.rule(f"[bold]{index}/{total}[/bold]  job {c.job_id}")
-    rows = (
+def header_rows(c: Candidate) -> tuple[tuple[str, str], ...]:
+    """The job header a labeler sees: (name, value) rows.
+
+    The single source for the human screen and the LLM annotator's job metadata, so both
+    get exactly the same fields.
+    """
+    return (
         ("repo", c.repo),
         ("workflow", f"{c.workflow_name} ({c.workflow_path})"),
         ("event", f"{c.event} on {c.head_branch or '?'}  runner: {c.runner_os or '?'}"),
         ("failed steps", ", ".join(c.failed_steps) or "(none recorded)"),
         ("url", f"https://github.com/{c.repo}/actions/runs/{c.run_id}/job/{c.job_id}"),
     )
-    for name, value in rows:
+
+
+def render_header(console: Console, c: Candidate, index: int, total: int) -> None:
+    console.rule(f"[bold]{index}/{total}[/bold]  job {c.job_id}")
+    for name, value in header_rows(c):
         line = Text(f"{name:>12}: ", style="bold")
         line.append(value)
         console.print(line, highlight=False)
