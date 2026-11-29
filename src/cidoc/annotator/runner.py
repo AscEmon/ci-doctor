@@ -1,0 +1,237 @@
+"""Run the LLM annotator over jobs and append its labels to labels_<annotator>.jsonl.
+
+Never data/labels.jsonl: the output path goes through guard_output_path before the file
+is opened, and the annotator reads the human labels only to pick jobs (ids and split),
+never to build a prompt.
+"""
+
+import hashlib
+import json
+import os
+import re
+from collections.abc import Callable, Iterable
+from dataclasses import asdict, dataclass, field
+from datetime import datetime
+from pathlib import Path
+
+from cidoc.analyze.costguard import CostGuard, estimate_call
+from cidoc.annotator.cache import AnnotationCache, CachedAnswer, annotation_key, input_hash
+from cidoc.annotator.prompt import AnnotatorPrompt, FixSummary
+from cidoc.annotator.request import InvalidAnnotationError, parse_annotation, request_annotation
+from cidoc.annotator.schema import Annotation
+from cidoc.labeling.labels import LABELS_FILENAME, Label, load_labels
+from cidoc.labeling.session import Candidate
+from cidoc.llm.base import LLMError, LLMProvider
+
+LLM_PREFIX = "llm-"
+_UNSAFE = re.compile(r"[^a-z0-9_-]+")
+NAME_MAX_CHARS = 32
+HASH_CHARS = 8
+
+
+def llm_annotator_name(provider: str, model: str) -> str:
+    """ "llm-<provider>-<model>", lowercased, other characters as "-", at most 32 chars.
+
+    A name that has to be cut ends in a hash of the full one, so two long model names
+    never share an output file. Also a valid labels_<name>.jsonl name.
+    """
+    raw = f"{LLM_PREFIX}{provider}-{model}".lower()
+    name = _UNSAFE.sub("-", raw).strip("-")
+    if len(name) <= NAME_MAX_CHARS:
+        return name
+    digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:HASH_CHARS]
+    head = name[: NAME_MAX_CHARS - HASH_CHARS - 1].rstrip("-_")
+    return f"{head}-{digest}"
+
+
+class ProtectedPathError(ValueError):
+    """The output path is (or points at) the human labels file."""
+
+
+def guard_output_path(path: Path, data_dir: Path) -> Path:
+    """`path`, unless writing there could touch data/labels.jsonl; then ProtectedPathError.
+
+    Refuses the name labels.jsonl anywhere, the resolved path of data/labels.jsonl, and
+    any existing file that is the same file (a symlink or hard link to it).
+    """
+    protected = data_dir / LABELS_FILENAME
+    if path.name == LABELS_FILENAME or path.resolve() == protected.resolve():
+        raise ProtectedPathError(f"refusing to write LLM labels to {path}: human labels file")
+    if path.exists() and protected.exists() and os.path.samefile(path, protected):
+        raise ProtectedPathError(f"refusing to write LLM labels to {path}: it is {protected}")
+    return path
+
+
+def append_llm_label(path: Path, data_dir: Path, label: Label) -> None:
+    """Append one LLM label and fsync. The only place the annotator writes labels."""
+    guard_output_path(path, data_dir)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(asdict(label), ensure_ascii=False) + "\n")
+        fh.flush()
+        os.fsync(fh.fileno())
+
+
+class MixedPromptVersionError(ValueError):
+    """The output file holds labels from another prompt version."""
+
+
+def done_entries(path: Path, prompt_version: str) -> set[tuple[int, int]]:
+    """(job_id, repeat) pairs already in the output file, for resuming.
+
+    MixedPromptVersionError if any label there came from another prompt version: one
+    file is one experiment.
+    """
+    labels = load_labels(path)
+    others = sorted({lbl.prompt_version or "?" for lbl in labels} - {prompt_version})
+    if others:
+        raise MixedPromptVersionError(
+            f"{path} has labels from prompt version(s) {', '.join(others)}, not"
+            f" {prompt_version}; move it aside or use another annotator name"
+        )
+    return {(lbl.job_id, lbl.repeat or 0) for lbl in labels}
+
+
+@dataclass(frozen=True)
+class AnnotationTask:
+    candidate: Candidate
+    split: str
+    """The job's split, copied from its human label (so agreement compares like with like)."""
+    log_text: str
+    fix: FixSummary | None = None
+
+
+@dataclass(frozen=True)
+class ItemFailure:
+    job_id: int
+    repeat: int
+    reason: str
+    api_error: bool
+    """True for an API failure (not cached; the next run retries)."""
+
+
+@dataclass
+class RunSummary:
+    labeled: int = 0
+    cached: int = 0
+    """Labels written from cached answers: no call."""
+    already_done: int = 0
+    calls: int = 0
+    failures: list[ItemFailure] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class RunContext:
+    provider: LLMProvider
+    prompt: AnnotatorPrompt
+    cache: AnnotationCache
+    annotator: str
+    out_path: Path
+    data_dir: Path
+    clock: Callable[[], datetime]
+    guard: CostGuard | None = None
+    refresh: bool = False
+
+
+def _ask(ctx: RunContext, task: AnnotationTask, repeat: int) -> tuple[CachedAnswer, bool]:
+    """(answer, from_cache). Raises LLMError (not cached) or BudgetExceededError."""
+    item = ctx.prompt.build(task.candidate, task.log_text, task.fix)
+    key = annotation_key(
+        ctx.prompt.version,
+        task.candidate.job_id,
+        ctx.provider.model,
+        repeat,
+        input_hash(item.user),
+    )
+    if not ctx.refresh:
+        hit = ctx.cache.get(key)
+        if hit is not None:
+            return hit, True
+    if ctx.guard is not None:
+        ctx.guard.check(estimate_call(ctx.prompt.system, item.user))
+    response = request_annotation(ctx.provider, ctx.prompt, item)
+    if ctx.guard is not None:
+        ctx.guard.charge(response)
+    annotation: Annotation | None = None
+    failure: str | None = None
+    try:
+        annotation = parse_annotation(response, item)
+    except InvalidAnnotationError as exc:
+        failure = str(exc)
+    answer = CachedAnswer(annotation, failure, response.text, response.usage)
+    ctx.cache.put(
+        key,
+        answer,
+        {
+            "prompt_version": ctx.prompt.version,
+            "job_id": task.candidate.job_id,
+            "model": ctx.provider.model,
+            "repeat": repeat,
+            "input_hash": input_hash(item.user),
+        },
+    )
+    return answer, False
+
+
+def to_label(ctx: RunContext, task: AnnotationTask, repeat: int, a: Annotation) -> Label:
+    c = task.candidate
+    return Label(
+        job_id=c.job_id,
+        repo=c.repo,
+        run_id=c.run_id,
+        category=a.category,
+        root_cause=a.root_cause,
+        evidence_lines=list(a.evidence_lines),
+        confidence=a.confidence,
+        log_path=c.log_path,
+        labeled_at=ctx.clock().isoformat(),
+        split=task.split,
+        annotator=ctx.annotator,
+        repeat=repeat,
+        prompt_version=ctx.prompt.version,
+        rule=a.rule,
+    )
+
+
+def run_annotation(
+    ctx: RunContext,
+    tasks: Iterable[AnnotationTask],
+    repeats: int,
+    on_item: Callable[[AnnotationTask, int, str], None] | None = None,
+) -> RunSummary:
+    """Annotate each task `repeats` times (repeat 0 first), skipping pairs already written.
+
+    An API error is recorded and the run goes on; BudgetExceededError stops it.
+    `on_item(task, repeat, outcome)` reports progress.
+    """
+    guard_output_path(ctx.out_path, ctx.data_dir)
+    done = done_entries(ctx.out_path, ctx.prompt.version)
+    summary = RunSummary()
+    for task in tasks:
+        job_id = task.candidate.job_id
+        for repeat in range(repeats):
+            if (job_id, repeat) in done:
+                summary.already_done += 1
+                continue
+            try:
+                answer, cached = _ask(ctx, task, repeat)
+            except LLMError as exc:
+                summary.failures.append(ItemFailure(job_id, repeat, str(exc), api_error=True))
+                if on_item:
+                    on_item(task, repeat, f"API error: {exc}")
+                continue
+            summary.calls += not cached
+            if answer.annotation is None:
+                reason = answer.failure or "invalid answer"
+                summary.failures.append(ItemFailure(job_id, repeat, reason, api_error=False))
+                if on_item:
+                    on_item(task, repeat, f"invalid: {reason}")
+                continue
+            append_llm_label(
+                ctx.out_path, ctx.data_dir, to_label(ctx, task, repeat, answer.annotation)
+            )
+            summary.labeled += 1
+            summary.cached += cached
+            if on_item:
+                on_item(task, repeat, answer.annotation.category + (" (cached)" if cached else ""))
+    return summary

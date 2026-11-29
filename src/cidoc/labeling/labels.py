@@ -104,6 +104,12 @@ class Label:
     """Evaluation set (one of SPLITS); missing is read as "dev", legacy "test" as "test1"."""
     annotator: str | None = None
     """Who labeled it when not the primary labeler (a second annotator); None otherwise."""
+    repeat: int | None = None
+    """LLM annotator only: which of the --repeats runs (0 is the primary label)."""
+    prompt_version: str | None = None
+    """LLM annotator only: the annotator prompt version that produced it."""
+    rule: str | None = None
+    """LLM annotator only: the decision question and definition it cited."""
 
 
 def label_from_record(record: dict[str, Any]) -> Label:
@@ -138,11 +144,12 @@ def load_labels(path: Path, on_bad_line: Callable[[int], None] | None = None) ->
 def newest_labels(labels: list[Label]) -> dict[int, Label]:
     """The newest label per job, in file order of those newest labels.
 
-    Records whose category is not in the taxonomy (e.g. a skip) are ignored.
+    Records whose category is not in the taxonomy (e.g. a skip) are ignored, as are LLM
+    repeats other than 0: repeat 0 is an LLM annotator's primary label.
     """
     newest: dict[int, Label] = {}
     for label in labels:
-        if label.category in CATEGORIES:
+        if label.category in CATEGORIES and label.repeat in (None, 0):
             newest.pop(label.job_id, None)  # keep file order of the newest
             newest[label.job_id] = label
     return newest

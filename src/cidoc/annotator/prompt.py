@@ -201,6 +201,22 @@ def render_metadata(c: Candidate) -> str:
     return "\n".join(f"{name}: {value}" for name, value in header_rows(c))
 
 
+_PLACEHOLDER = Candidate(
+    job_id=0,
+    repo="{repo}",
+    run_id=0,
+    workflow_name="{workflow_name}",
+    workflow_path="{workflow_path}",
+    event="{event}",
+    head_branch="{head_branch}",
+    failed_steps=["{failed_steps}"],
+    runner_os="{runner_os}",
+    log_path="",
+)
+HEADER_LAYOUT = render_metadata(_PLACEHOLDER)
+"""The job header's fields and layout, for the version hash: a header change is a new prompt."""
+
+
 @dataclass(frozen=True)
 class AnnotatorInput:
     user: str
@@ -248,6 +264,7 @@ def build_annotator_prompt(
             "user": USER_TEMPLATE,
             "fix": FIX_TEMPLATE if with_fix else None,
             "schema": ANNOTATION_SCHEMA,
+            "header": HEADER_LAYOUT,
             "options": {
                 "budget_tokens": budget_tokens,
                 "with_fix": with_fix,
