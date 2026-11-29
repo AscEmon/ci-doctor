@@ -426,3 +426,67 @@ def test_last_still_passes_over_skips(skipped: Path, monkeypatch: pytest.MonkeyP
     assert code == 0, out
     assert "Editing label for job 11" in out
     assert "was skipped" not in out
+
+
+# --- marking a label as a skip -------------------------------------------------------
+
+
+def test_edit_marks_a_label_as_skip_and_eval_stops_scoring_it(
+    skipped: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (skipped / "labels.jsonl").write_text(
+        json.dumps(record(11, split="dev")) + "\n" + json.dumps(record(12, split="dev")) + "\n",
+        encoding="utf-8",
+    )
+    before = lines(skipped)
+    eval_before = CliRunner().invoke(app, ["eval", "--model", "regex-baseline", "--split", "dev"])
+    assert "[2/2] job 12" in eval_before.output
+
+    code, out = edit(monkeypatch, ["12"], "sy")
+
+    assert code == 0, out
+    assert "Replace the test_failure label for job 12 with a skip? (y/n)" in out
+    assert "Saved: job 12 is now skipped (was test_failure)." in out
+    after = lines(skipped)
+    assert len(after) == 2
+    assert after[0] == before[0]  # other lines byte for byte
+    skip = json.loads(after[1])
+    assert {k: skip[k] for k in ("job_id", "category", "annotator", "split")} == {
+        "job_id": 12,
+        "category": "skip",
+        "annotator": "main",
+        "split": "dev",
+    }
+    assert (skip["root_cause"], skip["evidence_lines"], skip["confidence"]) == ("", [], 0)
+    assert (skip["hint"], skip["seconds"]) == (None, None)
+    assert skip["labeled_at"] == "2026-10-30T00:00:00+00:00"  # when the job was first seen
+    assert skip["edited_at"] is not None
+    assert find_label(skipped / "labels.jsonl", 12, include_skips=True).label.category == "skip"
+    with pytest.raises(LabelNotFoundError):
+        find_label(skipped / "labels.jsonl", 12)  # no label left for job 12
+
+    eval_after = CliRunner().invoke(app, ["eval", "--model", "regex-baseline", "--split", "dev"])
+    assert eval_after.exit_code == 0, eval_after.output
+    assert "[1/1] job 11" in eval_after.output
+    assert "job 12" not in eval_after.output  # no longer scored
+
+
+def test_answering_no_keeps_the_label(skipped: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    before = lines(skipped)
+
+    code, out = edit(monkeypatch, ["11"], "sn")
+
+    assert code == 0, out
+    assert "Label unchanged." in out
+    assert lines(skipped) == before
+
+
+def test_a_label_marked_as_skip_can_be_labeled_again(
+    skipped: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert edit(monkeypatch, ["11"], "sy")[0] == 0
+
+    code, out = edit(monkeypatch, ["11"], "43", "missing import in main.dart\n5\n")
+
+    assert code == 0, out
+    assert "Saved: job 11 labeled dart_compile (was skipped)" in out

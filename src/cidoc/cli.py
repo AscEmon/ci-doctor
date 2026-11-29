@@ -2,6 +2,7 @@
 
 import random
 import sqlite3
+from dataclasses import asdict
 from datetime import UTC, datetime
 from importlib.metadata import version
 from pathlib import Path
@@ -84,6 +85,7 @@ from cidoc.labeling.labels import (
     CATEGORIES,
     DEV_SPLIT,
     LABELS_FILENAME,
+    MAIN_ANNOTATOR,
     SKIP_CATEGORY,
     SPLITS,
     TEST2_SPLIT,
@@ -95,6 +97,7 @@ from cidoc.labeling.labels import (
     load_labels,
     newest_labels,
     replace_label_line,
+    skip_record,
 )
 from cidoc.labeling.manifest import (
     ManifestError,
@@ -123,6 +126,7 @@ from cidoc.labeling.session import (
     label_one,
     load_candidates,
     pick_stratified,
+    read_key,
     render_header,
     run_session,
 )
@@ -1266,8 +1270,10 @@ def label_edit(
 ) -> None:
     """Change a label's category, root cause, evidence or confidence (Enter keeps each).
 
-    A job whose newest record is a skip can be opened by its id (not with --last) and
-    turned into a label: every field is asked for, as when labeling.
+    Pressing s at the category replaces the label with a skip record, after a y/n
+    confirmation; eval then no longer scores the job. A job whose newest record is a
+    skip can be opened by its id (not with --last) and turned into a label: every field
+    is asked for, as when labeling.
     """
     if (job_id is None) == (not last):
         console.print("[red]Give a job id or --last (not both).[/red]")
@@ -1322,6 +1328,8 @@ def edit_stored_label(
         f" (labeled {current.labeled_at}). Enter keeps the current value."
     )
     changes = edit_one(console, typer.getchar, console.input, current, full.total_lines, views)
+    if changes is None:
+        return skip_stored_label(labels_path, stored)
 
     changed = [k for k, v in changes.items() if stored.record.get(k) != v]
     if not changed:
@@ -1330,6 +1338,38 @@ def edit_stored_label(
     record = {**stored.record, **changes, "edited_at": datetime.now(UTC).isoformat()}
     replace_label_line(labels_path, stored.line_index, record)
     console.print(f"Saved: changed {', '.join(changed)} for job {current.job_id}.")
+    return "saved"
+
+
+def skip_stored_label(labels_path: Path, stored: StoredLabel) -> EditOutcome:
+    """Replace a label with a main labeler skip record, after a y/n confirmation.
+
+    The skip keeps the job's identity and split and drops the cause, evidence,
+    confidence and hint; eval no longer scores the job.
+    """
+    current = stored.label
+    answer = read_key(
+        console,
+        typer.getchar,
+        ["y", "n"],
+        f"Replace the {current.category} label for job {current.job_id} with a skip? (y/n)",
+    )
+    if answer != "y":
+        console.print("Label unchanged.")
+        return "unchanged"
+    skip = skip_record(
+        current.job_id,
+        current.repo,
+        current.run_id,
+        current.log_path,
+        current.labeled_at,
+        current.split or "",
+        MAIN_ANNOTATOR,
+        None,
+    )
+    record = {**asdict(skip), "split": current.split, "edited_at": datetime.now(UTC).isoformat()}
+    replace_label_line(labels_path, stored.line_index, record)
+    console.print(f"Saved: job {current.job_id} is now skipped (was {current.category}).")
     return "saved"
 
 

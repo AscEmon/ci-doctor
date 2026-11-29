@@ -113,7 +113,7 @@ A skip means "the log does not show why the step failed". It is an answer, not a
 
 | Annotator | What a skip writes |
 |---|---|
-| Main human (`cidoc label`) | A record with category `skip` and annotator `main` (job id, seconds, split; no cause, evidence or confidence). The job is not offered again. |
+| Main human (`cidoc label`) | A record with category `skip` and annotator `main` (job id, seconds, split; no cause, evidence or confidence). The job is not offered again. `cidoc label edit <job>` turns a skip into a label, and s (after a y/n confirmation) turns a label into a skip. |
 | Second human (`--annotator`) | A record with category `skip` (job id, annotator, seconds, split; no cause, evidence or confidence). Resume moves past it. |
 | LLM annotator | A label with category `skip` (evidence may be empty). |
 

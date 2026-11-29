@@ -350,20 +350,23 @@ def edit_one(
     current: Label,
     total_lines: int,
     views: ViewToggle | None = None,
-) -> dict[str, object]:
+) -> dict[str, object] | None:
     """Ask for each editable field with the current value pre-filled; Enter keeps it.
 
-    Returns only the editable fields (category, root_cause, evidence_lines, confidence).
-    Raises QuitRequestedError on quit, in which case nothing is changed.
+    Returns only the editable fields (category, root_cause, evidence_lines, confidence),
+    or None when s (skip) is pressed at the category: the caller decides what a skip
+    means. Raises QuitRequestedError on quit, in which case nothing is changed.
     """
     can_toggle = views is not None and views.can_toggle
-    keys = [*CATEGORY_KEYS, *KEEP_KEYS, *([TOGGLE_VIEW_KEY] if can_toggle else [])]
+    keys = [*CATEGORY_KEYS, *KEEP_KEYS, SKIP_KEY, *([TOGGLE_VIEW_KEY] if can_toggle else [])]
     while True:
         render_menu(console, can_toggle)
         key = read_key(console, getch, keys, f"category [{current.category}]>")
         if key != TOGGLE_VIEW_KEY or views is None:
             break
         views.toggle()
+    if key == SKIP_KEY:
+        return None
     category = current.category if key in KEEP_KEYS else CATEGORY_KEYS[key]
 
     root_cause = ask_until_valid(
