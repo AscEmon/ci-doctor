@@ -490,3 +490,197 @@ def test_a_label_marked_as_skip_can_be_labeled_again(
 
     assert code == 0, out
     assert "Saved: job 11 labeled dart_compile (was skipped)" in out
+
+
+# --- frozen labels -------------------------------------------------------------------
+
+
+@pytest.fixture
+def split_labels(env: Path) -> Path:
+    """Jobs 11, 12 in test2, 13 in dev; job 12's root cause is a marker."""
+    (env / "labels.jsonl").write_text(
+        json.dumps(record(11, split="test2")) + "\n"
+        + json.dumps(record(12, split="test2", root_cause="SECRET-ROOT-CAUSE")) + "\n"
+        + json.dumps(record(13, split="dev")) + "\n",
+        encoding="utf-8",
+    )  # fmt: skip
+    return env
+
+
+def run(args: list[str]) -> tuple[int, str]:
+    result = CliRunner().invoke(app, ["label", *args], terminal_width=200)
+    return result.exit_code, " ".join(result.output.split())
+
+
+FROZEN = Path("docs/frozen")
+
+
+def freeze_file(tmp: Path) -> Path:
+    (path,) = sorted((tmp / FROZEN).glob("*.json"))
+    return path
+
+
+def test_freeze_records_the_split_without_log_text(split_labels: Path) -> None:
+    code, out = run(["freeze", "--split", "test2"])
+
+    assert code == 0, out
+    assert "Froze 2 test2 labels" in out
+    path = freeze_file(split_labels.parent)
+    assert path.name == f"test2_{datetime.now(UTC).date().isoformat()}.json"
+    text = path.read_text()
+    assert "SECRET-ROOT-CAUSE" not in text  # only inside the record hash
+    assert "line " not in text  # no log content
+    body = json.loads(text)
+    assert [e["job_id"] for e in body["labels"]] == [11, 12]
+    assert set(body["labels"][0]) == {
+        "job_id",
+        "category",
+        "evidence_lines",
+        "confidence",
+        "record_sha256",
+    }
+    assert len(body["set_sha256"]) == 64
+
+    assert run(["freeze", "--split", "test2"]) == (
+        0,
+        "Nothing new to freeze in test2: 2 labels already frozen.",
+    )
+
+
+def test_edit_of_a_frozen_label_is_refused(
+    split_labels: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert run(["freeze", "--split", "test2"])[0] == 0
+    before = lines(split_labels)
+
+    code, out = edit(monkeypatch, ["12"], "4", "x\n5\n")
+
+    assert code == 1
+    flat = " ".join(out.split())
+    assert "Job 12 is frozen in docs/frozen/test2_" in flat
+    assert '--unfreeze --reason "<why>"' in flat
+    assert lines(split_labels) == before
+    # Not frozen: the dev label and --last on it still edit normally.
+    assert edit(monkeypatch, ["13"], "\r\r", "\n\n")[0] == 0
+
+
+def test_unfreeze_needs_a_reason(split_labels: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    assert run(["freeze", "--split", "test2"])[0] == 0
+
+    for args in (
+        ["12", "--unfreeze"],
+        ["12", "--reason", "x"],
+        ["12", "--unfreeze", "--reason", " "],
+    ):
+        code, out = edit(monkeypatch, args, "")
+        assert code == 2, out
+        assert "--unfreeze and --reason" in out
+
+
+def test_unfreeze_logs_the_change_and_verify_accepts_it(
+    split_labels: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert run(["freeze", "--split", "test2"])[0] == 0
+
+    # category 4 (dart_compile), new root cause, evidence 5, confidence 3
+    code, out = edit(
+        monkeypatch,
+        ["12", "--unfreeze", "--reason", "guideline Q2: compile error first"],
+        "43",
+        "missing import\n5\n",
+    )
+
+    assert code == 0, out
+    assert "Frozen label changed; logged in docs/frozen/changes.log" in " ".join(out.split())
+    (entry,) = [json.loads(x) for x in (split_labels.parent / FROZEN / "changes.log").open()]
+    assert entry["job_id"] == 12
+    assert entry["reason"] == "guideline Q2: compile error first"
+    assert entry["freeze_file"] == freeze_file(split_labels.parent).name
+    assert (entry["old"]["category"], entry["new"]["category"]) == ("test_failure", "dart_compile")
+    assert (entry["old"]["evidence_lines"], entry["new"]["evidence_lines"]) == ([3], [5])
+    assert (entry["old"]["confidence"], entry["new"]["confidence"]) == (2, 3)
+    assert "SECRET-ROOT-CAUSE" not in json.dumps(entry)  # root causes only as hashes
+    assert entry["old"]["root_cause_sha256"] != entry["new"]["root_cause_sha256"]
+
+    code, out = run(["verify-frozen"])
+    assert code == 0, out
+    assert "unfrozen test2_" in out
+    assert "reason: guideline Q2: compile error first" in out
+    assert "0 unlogged differences, 1 logged changes" in out
+
+
+def test_verify_frozen_detects_a_manual_edit(split_labels: Path) -> None:
+    assert run(["freeze", "--split", "test2"])[0] == 0
+    assert run(["verify-frozen"]) == (
+        0,
+        "Checked 2 frozen labels in 1 freeze files: 0 unlogged differences, 0 logged changes.",
+    )
+    path = split_labels / "labels.jsonl"
+    path.write_text(path.read_text().replace('"confidence": 2', '"confidence": 1', 1))
+
+    code, out = run(["verify-frozen"])
+
+    assert code == 1
+    assert "DIFFERS test2_" in out
+    assert "job 11: confidence: 2 -> 1" in out
+    assert "1 unlogged differences" in out
+
+
+def test_verify_frozen_detects_root_cause_edits_and_removed_labels(split_labels: Path) -> None:
+    assert run(["freeze", "--split", "test2"])[0] == 0
+    path = split_labels / "labels.jsonl"
+    kept = [x for x in path.read_text().splitlines(keepends=True) if '"job_id": 11' not in x]
+    path.write_text("".join(kept).replace("SECRET-ROOT-CAUSE", "other"))
+
+    code, out = run(["verify-frozen"])
+
+    assert code == 1
+    assert "job 11: no record in labels.jsonl" in out
+    assert "job 12: other fields of the record changed (e.g. root cause)" in out
+
+
+def test_verify_frozen_detects_an_edited_freeze_file(split_labels: Path) -> None:
+    assert run(["freeze", "--split", "test2"])[0] == 0
+    path = freeze_file(split_labels.parent)
+    body = json.loads(path.read_text())
+    body["labels"] = body["labels"][:1]  # drop job 12 from the freeze
+    path.write_text(json.dumps(body))
+
+    code, out = run(["verify-frozen"])
+
+    assert code == 1
+    assert "freeze file edited: set hash does not match" in out
+
+
+def test_new_labels_after_a_freeze_stay_editable_until_frozen(
+    split_labels: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert run(["freeze", "--split", "test2"])[0] == 0
+    path = split_labels / "labels.jsonl"
+    with path.open("a") as fh:
+        fh.write(json.dumps(record(14, split="test2")) + "\n")
+    log = split_labels / "logs/o__a/14.log.gz"
+    log.write_bytes(gzip.compress(LOG.encode()))
+
+    assert edit(monkeypatch, ["14"], "\r\r", "\n\n")[0] == 0  # new label: allowed
+
+    code, out = run(["freeze", "--split", "test2"])
+    assert code == 0, out
+    assert "Froze 1 test2 labels" in out
+    assert "(2 were already frozen)" in out
+    assert len(list((split_labels.parent / FROZEN).glob("*.json"))) == 2  # *_2.json
+    assert edit(monkeypatch, ["14"], "\r\r", "\n\n")[0] == 1  # now frozen
+    assert run(["verify-frozen"])[0] == 0
+
+
+def test_review_passes_over_frozen_dev_labels(
+    split_labels: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert run(["freeze", "--split", "dev"])[0] == 0
+
+    code, out = review(monkeypatch, [])
+
+    assert code == 0, out
+    flat = " ".join(out.split())
+    assert "job 13: frozen in docs/frozen/dev_" in flat
+    assert "0 changed, 0 kept, 0 skipped (log missing), 1 frozen." in flat

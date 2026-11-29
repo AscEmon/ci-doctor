@@ -30,6 +30,8 @@ class Settings(BaseSettings):
     gemini_api_key: SecretStr | None = None
     github_api_url: str = "https://api.github.com"
     data_dir: Path = Path("data")
+    frozen_dir: Path = Path("docs/frozen")
+    """Freeze files of labels (committed to git; no log content)."""
 
     # Analyzer settings, all from CIDOC_* env vars.
     cidoc_model: str = DEFAULT_MODEL

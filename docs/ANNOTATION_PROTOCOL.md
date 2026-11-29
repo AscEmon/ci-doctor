@@ -90,9 +90,16 @@ Test splits are labeled and annotated once, with everything fixed in advance.
    (job ids, split, seed, N, hash of `labels.jsonl`). Later runs use exactly those jobs;
    different `--split`, `--sample` or `--seed` is refused. LLM annotators use the same
    jobs with `--manifest data/sample_<name>.json`.
-4. **One experiment per file.** An LLM output file holding labels from another prompt
+4. **Freeze the labels.** `cidoc label freeze --split test2` writes
+   `docs/frozen/test2_<date>.json` (job ids, categories, evidence lines, confidence and a
+   hash of each full record; no log text or root causes), which is committed. `cidoc
+   label edit` then refuses those labels; `--unfreeze --reason "<why>"` overrides and
+   appends the change to `docs/frozen/changes.log` (root causes as hashes). Labels added
+   later are frozen by another `label freeze`. `cidoc label verify-frozen` must pass
+   before results are reported.
+5. **One experiment per file.** An LLM output file holding labels from another prompt
    version is refused; start a new file for a new version.
-5. **No tuning on test results.** After a test-split run, the guideline and prompt are
+6. **No tuning on test results.** After a test-split run, the guideline and prompt are
    not changed to improve that split's agreement. A changed version is a new experiment
    on a new sample.
 

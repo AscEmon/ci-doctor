@@ -81,6 +81,16 @@ from cidoc.eval.runner import (
 from cidoc.github_client import GitHubClient
 from cidoc.labeling.agreement import compute_agreement
 from cidoc.labeling.display import render_agreement, render_multi_agreement
+from cidoc.labeling.freeze import (
+    CHANGES_LOG,
+    FreezeError,
+    current_records,
+    freeze_split,
+    frozen_in,
+    load_freezes,
+    log_change,
+    verify_frozen,
+)
 from cidoc.labeling.labels import (
     CATEGORIES,
     DEV_SPLIT,
@@ -1267,6 +1277,14 @@ def label_edit(
     last: Annotated[
         bool, typer.Option("--last", help="Edit the most recently written label.")
     ] = False,
+    unfreeze: Annotated[
+        bool,
+        typer.Option("--unfreeze", help="Allow editing a frozen label (needs --reason; logged)."),
+    ] = False,
+    reason: Annotated[
+        str | None,
+        typer.Option(help="Why a frozen label changes; written to docs/frozen/changes.log."),
+    ] = None,
 ) -> None:
     """Change a label's category, root cause, evidence or confidence (Enter keeps each).
 
@@ -1274,17 +1292,39 @@ def label_edit(
     confirmation; eval then no longer scores the job. A job whose newest record is a
     skip can be opened by its id (not with --last) and turned into a label: every field
     is asked for, as when labeling.
+
+    A frozen label (see `label freeze`) is refused unless --unfreeze --reason is given;
+    the change is then appended to docs/frozen/changes.log.
     """
     if (job_id is None) == (not last):
         console.print("[red]Give a job id or --last (not both).[/red]")
         raise typer.Exit(2)
-    data_dir = get_settings().data_dir
+    reason = (reason or "").strip() or None
+    if unfreeze != (reason is not None):
+        console.print('[red]--unfreeze and --reason "<text>" go together.[/red]')
+        raise typer.Exit(2)
+    settings = get_settings()
+    data_dir = settings.data_dir
     labels_path = data_dir / LABELS_FILENAME
     try:
         stored = find_label(labels_path, None if last else job_id, include_skips=not last)
-    except LabelNotFoundError as exc:
-        console.print(f"[red]{exc}[/red]")
+        freeze = frozen_in(load_freezes(settings.frozen_dir), stored.record["job_id"])
+    except (LabelNotFoundError, FreezeError) as exc:
+        console.print(Text(str(exc), style="red"))
         raise typer.Exit(1) from None
+    if freeze is not None and not unfreeze:
+        console.print(
+            Text(
+                f"Job {stored.record['job_id']} is frozen in {freeze.path}; refusing to edit"
+                ' it. Override only with --unfreeze --reason "<why>" (logged in'
+                f" {settings.frozen_dir / CHANGES_LOG}).",
+                style="red",
+            ),
+            soft_wrap=True,
+        )
+        raise typer.Exit(1)
+    if freeze is None and unfreeze:
+        console.print("[dim]This label is not frozen; --unfreeze has no effect.[/dim]")
     try:
         outcome = edit_stored_label(labels_path, data_dir, stored)
     except QuitRequestedError:
@@ -1292,6 +1332,10 @@ def label_edit(
         raise typer.Exit(0) from None
     if outcome == "missing_log":
         raise typer.Exit(1)
+    if freeze is not None and reason is not None and outcome == "saved":
+        new = current_records(labels_path)[stored.record["job_id"]]
+        log = log_change(settings.frozen_dir, freeze, stored.record, new, reason, datetime.now(UTC))
+        console.print(Text(f"Frozen label changed; logged in {log}.", style="yellow"))
 
 
 EditOutcome = Literal["saved", "unchanged", "missing_log"]
@@ -1460,8 +1504,18 @@ def label_review(
         f"Reviewing {len(picks)} dev labels. Decide from the log and the guideline only,"
         " and record the reason in the root cause. q stops; reviewed labels are kept."
     )
-    counts = {"saved": 0, "unchanged": 0, "missing_log": 0}
+    try:
+        freezes = load_freezes(get_settings().frozen_dir)
+    except FreezeError as exc:
+        console.print(Text(str(exc), style="red"))
+        raise typer.Exit(1) from None
+    counts = {"saved": 0, "unchanged": 0, "missing_log": 0, "frozen": 0}
     for index, job_id in enumerate(picks, start=1):
+        frozen = frozen_in(freezes, job_id)
+        if frozen is not None:
+            console.print(f"[dim]job {job_id}: frozen in {frozen.path}, not reviewed.[/dim]")
+            counts["frozen"] += 1
+            continue
         # Looked up again each time, so the line index is current.
         stored = find_label(labels_path, job_id)
         try:
@@ -1473,8 +1527,77 @@ def label_review(
             break
     console.print(
         f"Reviewed: {counts['saved']} changed, {counts['unchanged']} kept,"
-        f" {counts['missing_log']} skipped (log missing)."
+        f" {counts['missing_log']} skipped (log missing)"
+        + (f", {counts['frozen']} frozen." if counts["frozen"] else ".")
     )
+
+
+@label_app.command("freeze")
+def label_freeze(
+    split: Annotated[str, typer.Option(help="Split to freeze: dev, test1 or test2.")],
+) -> None:
+    """Freeze every current label in --split: `label edit` will refuse to change them.
+
+    Writes docs/frozen/<split>_<date>.json (job ids, categories, evidence lines,
+    confidence and record hashes; no log text or root causes) for committing to git.
+    Labels added later can be frozen with another `label freeze`.
+    """
+    if split not in SPLITS:
+        console.print(f"[red]--split must be one of {', '.join(SPLITS)}.[/red]")
+        raise typer.Exit(2)
+    settings = get_settings()
+    labels_path = settings.data_dir / LABELS_FILENAME
+    try:
+        result = freeze_split(labels_path, settings.frozen_dir, split, datetime.now(UTC))
+    except FreezeError as exc:
+        console.print(Text(str(exc), style="red"))
+        raise typer.Exit(1) from None
+    if result.path is None:
+        console.print(
+            f"Nothing new to freeze in {split}: {result.already_frozen} labels already frozen."
+        )
+        return
+    console.print(
+        Text(
+            f"Froze {result.frozen} {split} labels in {result.path}"
+            f" ({result.already_frozen} were already frozen). Set hash {result.set_sha256}."
+            f" Commit it: git add {result.path}",
+        ),
+        soft_wrap=True,
+    )
+
+
+@label_app.command("verify-frozen")
+def label_verify_frozen() -> None:
+    """Check labels.jsonl against every freeze file; exit 1 on any unlogged difference.
+
+    Changes made with `label edit --unfreeze` are listed with their reason, not as errors.
+    """
+    settings = get_settings()
+    try:
+        result = verify_frozen(settings.data_dir / LABELS_FILENAME, settings.frozen_dir)
+    except FreezeError as exc:
+        console.print(Text(str(exc), style="red"))
+        raise typer.Exit(1) from None
+    if not result.freeze_files:
+        console.print(f"No freeze files in {settings.frozen_dir}.")
+        return
+    for d in result.differences:
+        where = d.freeze_file + (f" job {d.job_id}" if d.job_id is not None else "")
+        if d.logged_reason is None:
+            console.print(Text(f"DIFFERS {where}: {d.problem}", style="red"), soft_wrap=True)
+        else:
+            console.print(
+                Text(f"unfrozen {where}: {d.problem} (reason: {d.logged_reason})", "yellow"),
+                soft_wrap=True,
+            )
+    bad = len(result.unexplained)
+    console.print(
+        f"Checked {result.checked} frozen labels in {result.freeze_files} freeze files:"
+        f" {bad} unlogged differences, {len(result.differences) - bad} logged changes."
+    )
+    if bad:
+        raise typer.Exit(1)
 
 
 @app.command("agreement")
