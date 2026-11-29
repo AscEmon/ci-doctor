@@ -5,12 +5,15 @@ a refetched log or a changed fix summary is a new key. Answers that failed valid
 are cached too, so a rerun never pays twice for them; API errors are not cached.
 
 One JSON file per key under <data_dir>/cache/annotate/ (data/ is never committed).
+Each entry also records its prompt version, model and annotator, so one annotator's
+entries can be found (and purged) across prompt versions.
 """
 
 import hashlib
 import json
 import os
 import tempfile
+from collections.abc import Iterator
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
@@ -96,3 +99,22 @@ class AnnotationCache:
         except BaseException:
             Path(tmp).unlink(missing_ok=True)
             raise
+
+    def entries_for(self, annotator: str, model: str) -> Iterator[tuple[Path, dict[str, Any]]]:
+        """(path, entry) for every cached answer of this annotator, any prompt version.
+
+        Entries written before the annotator was recorded are matched by model name.
+        Unreadable files are left alone.
+        """
+        if not self.directory.is_dir():
+            return
+        for path in sorted(self.directory.glob("*.json")):
+            try:
+                entry = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if not isinstance(entry, dict):
+                continue
+            owner = entry.get("annotator")
+            if owner == annotator or (owner is None and entry.get("model") == model):
+                yield path, entry

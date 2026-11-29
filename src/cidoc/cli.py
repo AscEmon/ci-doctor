@@ -34,7 +34,7 @@ from cidoc.analyze.display import render_input, render_outputs, render_result, r
 from cidoc.analyze.inputs import AnalysisInput, InputError, resolve_input
 from cidoc.analyze.preprocess import preprocess
 from cidoc.analyze.prompt import GuidelineError, Prompt, load_prompt
-from cidoc.annotator.cache import AnnotationCache
+from cidoc.annotator.cache import CACHE_DIRNAME, AnnotationCache
 from cidoc.annotator.fix import fetch_fix_summary, load_fix_shas
 from cidoc.annotator.prompt import DEFAULT_TOKEN_BUDGET as ANNOTATOR_TOKEN_BUDGET
 from cidoc.annotator.prompt import FixSummary, load_annotator_prompt
@@ -43,11 +43,14 @@ from cidoc.annotator.runner import (
     AnnotationTask,
     MixedPromptVersionError,
     ProtectedPathError,
+    PurgePlan,
     RunContext,
     guard_output_path,
     llm_annotator_name,
     model_family,
     plan_annotation,
+    plan_purge,
+    purge,
     run_annotation,
 )
 from cidoc.config import MissingGeminiKeyError, MissingOAIBaseUrlError, get_settings
@@ -1554,6 +1557,33 @@ def context_length_hint(prompt_tokens: int) -> int:
     return size
 
 
+def purge_annotator(data_dir: Path, annotator: str, model: str, yes: bool) -> None:
+    """Show what --purge would delete, confirm, delete. Never labels.jsonl or other files."""
+    try:
+        plan: PurgePlan = plan_purge(data_dir, annotator, model)
+    except ProtectedPathError as exc:
+        console.print(Text(str(exc), style="red"))
+        raise typer.Exit(2) from None
+    if plan.empty:
+        console.print(f"Nothing to purge for {annotator}.")
+        return
+    console.print(f"--purge {annotator} deletes:")
+    if plan.label_file is not None:
+        console.print(Text(f"  {plan.label_file} ({plan.labels} labels)"), soft_wrap=True)
+    cache_dir = data_dir / CACHE_DIRNAME
+    console.print(Text(f"  {len(plan.cache_files)} cached answers in {cache_dir}"), soft_wrap=True)
+    console.print(f"  prompt versions: {', '.join(plan.prompt_versions)}")
+    if not yes and not typer.confirm("Delete these files?", default=False):
+        console.print("Nothing deleted.")
+        raise typer.Exit(1)
+    try:
+        purge(plan, data_dir)
+    except ProtectedPathError as exc:  # the file changed since it was listed
+        console.print(Text(str(exc), style="red"))
+        raise typer.Exit(2) from None
+    console.print(f"Purged {annotator}.")
+
+
 @app.command("annotate-llm")
 def annotate_llm(
     provider: Annotated[
@@ -1606,6 +1636,15 @@ def annotate_llm(
             help="Ask again for jobs whose cached answer failed validation (costs calls).",
         ),
     ] = False,
+    purge_run: Annotated[
+        bool,
+        typer.Option(
+            "--purge",
+            help="Delete this annotator's output file and cached answers (all prompt"
+            " versions), after confirmation. Calls no model.",
+        ),
+    ] = False,
+    yes: Annotated[bool, typer.Option("--yes", help="Do not ask before --purge.")] = False,
 ) -> None:
     """LLM annotator experiment: label human-labeled jobs blind, for agreement only.
 
@@ -1618,16 +1657,22 @@ def annotate_llm(
     if provider not in PROVIDERS:
         console.print(f"[red]--provider must be one of {', '.join(PROVIDERS)}.[/red]")
         raise typer.Exit(2)
+    if provider == "oai" and not model:
+        console.print("[red]--provider oai needs --model.[/red]")
+        raise typer.Exit(2)
+    name = model or settings.cidoc_model
+    if purge_run:
+        if manifest is not None or all_jobs or dry_run:
+            console.print("[red]--purge takes only --provider and --model (and --yes).[/red]")
+            raise typer.Exit(2)
+        purge_annotator(data_dir, llm_annotator_name(provider, name), name, yes)
+        return
     if split not in SPLITS:
         console.print(f"[red]--split must be one of {', '.join(SPLITS)}.[/red]")
         raise typer.Exit(2)
     if (manifest is None) == (not all_jobs):
         console.print("[red]Give --manifest <file> or --all (not both).[/red]")
         raise typer.Exit(2)
-    if provider == "oai" and not model:
-        console.print("[red]--provider oai needs --model.[/red]")
-        raise typer.Exit(2)
-    name = model or settings.cidoc_model
     family = model_family(name)
     if name == settings.cidoc_model:
         same = (

@@ -157,6 +157,11 @@ Notes:
   used in all pairwise numbers.
 - Answers are cached; reruns are free. An answer that failed validation is cached too and
   is asked again only with `--retry-invalid`.
+- A run that cannot be trusted (for example one made with a too-small server context
+  window) is discarded with `cidoc annotate-llm --provider <p> --model <m> --purge`: it
+  deletes that annotator's output file and its cached answers for every prompt version,
+  after listing them and asking (`--yes` skips the question). It never touches
+  `labels.jsonl` or other annotators' files.
 - A local OpenAI-compatible server (for example Ollama at `http://localhost:11434/v1`)
   keeps log excerpts on the machine.
 

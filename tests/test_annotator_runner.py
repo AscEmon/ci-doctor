@@ -24,6 +24,7 @@ from cidoc.annotator.runner import (
     llm_annotator_name,
     model_family,
     plan_annotation,
+    plan_purge,
     run_annotation,
 )
 from cidoc.db import DB_FILENAME, connect
@@ -504,3 +505,9 @@ def test_new_answer_with_twelve_lines_is_labeled_with_a_warning(data_dir: Path) 
 
     label = load_labels(ctx.out_path)[0]
     assert (label.evidence_lines, len(label.warnings or [])) == ([2, 1, 3, 2], 1)
+
+
+def test_plan_purge_refuses_names_that_are_not_llm_annotators(tmp_path: Path) -> None:
+    for name in ("bob", "main", "human"):
+        with pytest.raises(ProtectedPathError, match="not an LLM annotator"):
+            plan_purge(tmp_path, name, "m")

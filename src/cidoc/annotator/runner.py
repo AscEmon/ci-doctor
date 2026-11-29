@@ -19,7 +19,7 @@ from cidoc.annotator.cache import AnnotationCache, CachedAnswer, annotation_key,
 from cidoc.annotator.prompt import AnnotatorInput, AnnotatorPrompt, FixSummary
 from cidoc.annotator.request import InvalidAnnotationError, parse_annotation, request_annotation
 from cidoc.annotator.schema import Annotation
-from cidoc.labeling.labels import LABELS_FILENAME, Label, load_labels
+from cidoc.labeling.labels import LABELS_FILENAME, Label, annotator_filename, load_labels
 from cidoc.labeling.session import Candidate
 from cidoc.llm.base import LLMError, LLMProvider, StructuredResponse
 from cidoc.llm.openai_compat import PromptTruncatedError
@@ -96,6 +96,54 @@ def append_llm_label(path: Path, data_dir: Path, label: Label) -> None:
         fh.write(json.dumps(asdict(label), ensure_ascii=False) + "\n")
         fh.flush()
         os.fsync(fh.fileno())
+
+
+@dataclass(frozen=True)
+class PurgePlan:
+    """What --purge deletes for one LLM annotator."""
+
+    annotator: str
+    label_file: Path | None
+    """Its labels_<annotator>.jsonl, if it exists."""
+    labels: int
+    cache_files: list[Path]
+    prompt_versions: list[str]
+    """Prompt versions seen in the labels and cache entries."""
+
+    @property
+    def empty(self) -> bool:
+        return self.label_file is None and not self.cache_files
+
+
+def plan_purge(data_dir: Path, annotator: str, model: str) -> PurgePlan:
+    """Find an LLM annotator's output file and its cache entries (all prompt versions).
+
+    ProtectedPathError for a name that is not an LLM annotator's or a file that is (or
+    links to) data/labels.jsonl.
+    """
+    if not annotator.startswith(LLM_PREFIX):
+        raise ProtectedPathError(f"refusing to purge {annotator!r}: not an LLM annotator")
+    path = guard_output_path(data_dir / annotator_filename(annotator), data_dir)
+    labels = load_labels(path) if path.exists() else []
+    cache = AnnotationCache.in_data_dir(data_dir)
+    found = list(cache.entries_for(annotator, model))
+    versions = {lbl.prompt_version or "?" for lbl in labels}
+    versions |= {str(entry.get("prompt_version") or "?") for _, entry in found}
+    return PurgePlan(
+        annotator=annotator,
+        label_file=path if path.exists() else None,
+        labels=len(labels),
+        cache_files=[p for p, _ in found],
+        prompt_versions=sorted(versions),
+    )
+
+
+def purge(plan: PurgePlan, data_dir: Path) -> None:
+    """Delete what `plan` lists. The label file is checked against the guard again."""
+    if plan.label_file is not None:
+        guard_output_path(plan.label_file, data_dir).unlink(missing_ok=True)
+    for path in plan.cache_files:
+        path.unlink(missing_ok=True)
 
 
 class MixedPromptVersionError(ValueError):
@@ -238,6 +286,7 @@ def _meta(
 ) -> dict[str, object]:
     return {
         "prompt_version": ctx.prompt.version,
+        "annotator": ctx.annotator,
         "job_id": task.candidate.job_id,
         "model": ctx.provider.model,
         "repeat": repeat,

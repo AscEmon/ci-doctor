@@ -33,6 +33,8 @@ OPTIONS = (
     "--allow-same-model",
     "--with-fix",
     "--retry-invalid",
+    "--purge",
+    "--yes",
 )
 LOG = "".join(
     f"2026-10-01T00:00:00Z {line}\n"
@@ -350,3 +352,85 @@ def test_truncated_prompts_print_the_context_hint(
 @pytest.mark.parametrize(("tokens", "size"), [(1000, 2048), (6000, 8192), (7000, 16384)])
 def test_context_length_hint(tokens: int, size: int) -> None:
     assert context_length_hint(tokens) == size
+
+
+# --- --purge -------------------------------------------------------------------------
+
+CACHE = Path("cache/annotate")
+
+
+def cache_owners(data_dir: Path) -> list[str]:
+    return sorted(json.loads(p.read_text())["annotator"] for p in (data_dir / CACHE).glob("*.json"))
+
+
+def test_purge_deletes_only_this_annotators_file_and_cache(env: Path, fake: FakeProvider) -> None:
+    assert invoke([*RUN, "--all"])[0] == 0
+    other = ["annotate-llm", "--provider", "oai", "--model", "qwen2.5:7b", "--all"]
+    assert invoke(other)[0] == 0
+    # An entry from another prompt version, written before entries recorded the annotator.
+    (env / CACHE / "old.json").write_text(
+        json.dumps({"prompt_version": "old1", "model": "fake-model"})
+    )
+    (env / "labels_bob.jsonl").write_text("{}\n")
+    human_before = (env / "labels.jsonl").read_bytes()
+
+    code, out = invoke([*RUN, "--purge", "--yes"])
+
+    assert code == 0, out
+    assert f"{OUT} (2 labels)" in out
+    assert "3 cached answers" in out
+    assert "old1" in out
+    assert not (env / OUT).exists()
+    assert not (env / CACHE / "old.json").exists()
+    assert cache_owners(env) == ["llm-oai-qwen2-5-7b"] * 2
+    assert (env / "labels_llm-oai-qwen2-5-7b.jsonl").exists()
+    assert (env / "labels_bob.jsonl").exists()
+    assert (env / "labels.jsonl").read_bytes() == human_before
+
+    # Purged: the next run asks the model again.
+    calls = fake.calls
+    assert invoke([*RUN, "--all"])[0] == 0
+    assert fake.calls == calls + 2
+
+
+def test_purge_asks_first_and_keeps_everything_on_no(env: Path, fake: FakeProvider) -> None:
+    assert invoke([*RUN, "--all"])[0] == 0
+
+    result = CliRunner().invoke(app, [*RUN, "--purge"], input="n\n")
+
+    assert result.exit_code == 1
+    assert "Delete these files?" in result.output
+    assert "Nothing deleted." in result.output
+    assert (env / OUT).exists()
+    assert len(cache_owners(env)) == 2
+
+    result = CliRunner().invoke(app, [*RUN, "--purge"], input="y\n")
+    assert result.exit_code == 0, result.output
+    assert not (env / OUT).exists()
+    assert cache_owners(env) == []
+
+
+def test_purge_with_nothing_to_delete(env: Path) -> None:
+    code, out = invoke([*RUN, "--purge"])
+
+    assert code == 0, out
+    assert "Nothing to purge for llm-oai-fake-model." in out
+
+
+def test_purge_refuses_a_file_linked_to_labels_jsonl(env: Path) -> None:
+    (env / OUT).hardlink_to(env / "labels.jsonl")
+    human_before = (env / "labels.jsonl").read_bytes()
+
+    code, out = invoke([*RUN, "--purge", "--yes"])
+
+    assert code == 2
+    assert "refusing" in out
+    assert (env / OUT).exists()
+    assert (env / "labels.jsonl").read_bytes() == human_before
+
+
+def test_purge_takes_no_run_options(env: Path) -> None:
+    code, out = invoke([*RUN, "--purge", "--all"])
+
+    assert code == 2
+    assert "--purge takes only --provider and --model" in out
