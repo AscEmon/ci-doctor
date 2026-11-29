@@ -62,6 +62,11 @@ CATEGORY_HINTS: dict[str, str] = {
 
 CONFIDENCE_LEVELS = (1, 2, 3)
 
+SKIP_CATEGORY = "skip"
+"""A recorded skip: the cause is not visible. Written by a second annotator (`cidoc label
+--annotator`) and by the LLM annotator; never by a normal `cidoc label` session, whose
+skips leave no record. Not a taxonomy category, so eval and newest_labels ignore it."""
+
 # Which evaluation set a label belongs to (see the guideline's "Splits and integrity").
 # - dev: tunes the prompt and guideline. Labels written before splits existed have no
 #   "split" field and are read as "dev".
@@ -112,6 +117,8 @@ class Label:
     """LLM annotator only: the decision question and definition it cited."""
     model_family: str | None = None
     """LLM annotator only: the model's family (gemini, qwen, llama, ...), for reporting."""
+    seconds: float | None = None
+    """Second annotator only: seconds from showing the job to the answer (label or skip)."""
 
 
 def label_from_record(record: dict[str, Any]) -> Label:
@@ -169,6 +176,33 @@ def agreement_sample(labels: dict[int, Label], split: str, n: int, seed: int | N
     rng = random.Random(seed)  # noqa: S311 - sampling only, not security
     picked = rng.sample(pool, min(n, len(pool)))
     return sorted(picked, key=lambda lbl: lbl.job_id)
+
+
+def skip_record(
+    c_job_id: int,
+    repo: str,
+    run_id: int,
+    log_path: str,
+    labeled_at: str,
+    split: str,
+    annotator: str,
+    seconds: float | None,
+) -> Label:
+    """The record a second annotator's skip writes: no cause, evidence or confidence."""
+    return Label(
+        job_id=c_job_id,
+        repo=repo,
+        run_id=run_id,
+        category=SKIP_CATEGORY,
+        root_cause="",
+        evidence_lines=[],
+        confidence=0,
+        log_path=log_path,
+        labeled_at=labeled_at,
+        split=split,
+        annotator=annotator,
+        seconds=seconds,
+    )
 
 
 def append_label(path: Path, label: Label) -> None:

@@ -3,6 +3,7 @@
 import json
 import random
 import sqlite3
+import time
 from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, replace
@@ -22,6 +23,7 @@ from cidoc.labeling.labels import (
     Label,
     append_label,
     parse_evidence,
+    skip_record,
 )
 from cidoc.logview import FocusView, LogView, build_focus_view, build_view, read_log
 
@@ -400,12 +402,15 @@ def run_session(
     clock: Callable[[], datetime],
     split: str = TEST2_SPLIT,
     annotator: str | None = None,
+    timer: Callable[[], float] = time.monotonic,
 ) -> SessionResult:
     """Label each pick in turn, appending to `labels_path`.
 
     With `annotator` (a second annotator relabeling for agreement) the rule-based hint is
-    not shown and each label records the annotator's name. Nothing else differs: the
-    session never shows an existing label or a model prediction.
+    not shown, each record carries the annotator's name and the seconds taken, and a skip
+    is written as a "skip" record, so resuming moves past it and agreement can count it.
+    Without `annotator`, a skip writes nothing (the job is offered again next session).
+    The session never shows an existing label or a model prediction.
     """
     result = SessionResult()
     for index, c in enumerate(picks, start=1):
@@ -421,16 +426,32 @@ def run_session(
         hint = None if annotator is not None else hint_for_log(text, focus)
         render_header(console, c, index, len(picks))
         views.render()
+        started = timer()
         try:
             label = label_one(console, getch, ask, c, view.total_lines, clock(), views, hint, split)
         except QuitRequestedError:
             result.quit = True
             break
+        seconds = round(timer() - started, 1)
         if label is None:
             result.skipped += 1
+            if annotator is not None:
+                append_label(
+                    labels_path,
+                    skip_record(
+                        c.job_id,
+                        c.repo,
+                        c.run_id,
+                        c.log_path,
+                        clock().isoformat(),
+                        split,
+                        annotator,
+                        seconds,
+                    ),
+                )
             continue
         if annotator is not None:
-            label = replace(label, annotator=annotator)
+            label = replace(label, annotator=annotator, seconds=seconds)
         append_label(labels_path, label)
         result.labeled += 1
     return result

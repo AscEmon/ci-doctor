@@ -16,13 +16,16 @@ from typer.testing import CliRunner
 from cidoc.cli import app
 from cidoc.config import get_settings
 from cidoc.db import DB_FILENAME, connect
+from cidoc.eval.runner import load_cases
 from cidoc.labeling.labels import (
     CATEGORIES,
     CATEGORY_KEYS,
     Label,
     append_label,
     load_labels,
+    newest_labels,
     parse_evidence,
+    skip_record,
 )
 from cidoc.labeling.session import (
     QUIT_KEYS,
@@ -554,3 +557,79 @@ def test_session_writes_the_requested_split(tmp_path: Path) -> None:
     )
 
     assert json.loads(labels_path.read_text())["split"] == "dev"
+
+
+# --- skips: normal mode writes nothing, annotator mode writes a "skip" record ---------
+
+
+class Ticks:
+    """A timer that advances 2.5 s per reading."""
+
+    def __init__(self) -> None:
+        self.now = 0.0
+
+    def __call__(self) -> float:
+        self.now += 2.5
+        return self.now
+
+
+def test_normal_session_skip_writes_nothing(tmp_path: Path) -> None:
+    picks = [candidate(1, "o/a"), candidate(2, "o/a")]
+
+    labels_path, labeled, skipped, _, _ = session(
+        tmp_path, picks, Script(keys="s" + "61", answers=["golden mismatch", "4"])
+    )
+
+    assert (labeled, skipped) == (1, 1)
+    records = labels_path.read_text(encoding="utf-8").splitlines()
+    assert [json.loads(r)["job_id"] for r in records] == [2]
+    assert all(json.loads(r)["category"] != "skip" for r in records)
+    assert all(json.loads(r)["seconds"] is None for r in records)
+
+
+def test_annotator_session_records_skips_and_seconds(tmp_path: Path) -> None:
+    picks = [candidate(1, "o/a"), candidate(2, "o/a")]
+    for c in picks:
+        write_log(tmp_path, c)
+    out = tmp_path / "labels_bob.jsonl"
+    script = Script(keys="s" + "61", answers=["golden mismatch", "4"])
+
+    result = run_session(
+        Console(record=True, color_system=None),
+        picks,
+        tmp_path,
+        out,
+        script.getch,
+        script.ask,
+        clock=lambda: NOW,
+        split="test2",
+        annotator="bob",
+        timer=Ticks(),
+    )
+
+    assert (result.labeled, result.skipped) == (1, 1)
+    skip, label = load_labels(out)
+    assert (skip.job_id, skip.category, skip.annotator, skip.split) == (1, "skip", "bob", "test2")
+    assert (skip.root_cause, skip.evidence_lines, skip.seconds) == ("", [], 2.5)
+    assert (label.job_id, label.category, label.annotator, label.seconds) == (
+        2,
+        "test_failure",
+        "bob",
+        2.5,
+    )
+    assert list(newest_labels([skip, label])) == [2]  # skips never count as labels
+
+
+def test_eval_never_scores_skip_records(tmp_path: Path) -> None:
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    skip = skip_record(1, "o/a", 1, "logs/1.log.gz", "2026-11-29", "dev", "bob", 1.0)
+    real = replace(make_label(2), split="dev")
+    (data_dir / "labels.jsonl").write_text(
+        json.dumps(asdict(skip)) + "\n" + json.dumps(asdict(real)) + "\n", encoding="utf-8"
+    )
+
+    cases = load_cases(data_dir, lambda: connect(data_dir / DB_FILENAME), split="dev")
+
+    assert cases.labels_total == 1
+    assert cases.missing == [2]

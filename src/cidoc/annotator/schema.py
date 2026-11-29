@@ -9,9 +9,9 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, PositiveInt, field_validator, model_validator
 
-from cidoc.labeling.labels import CATEGORIES, CONFIDENCE_LEVELS
+from cidoc.labeling.labels import CATEGORIES, CONFIDENCE_LEVELS, SKIP_CATEGORY
 
-SKIP = "skip"
+SKIP = SKIP_CATEGORY
 ANNOTATOR_CATEGORIES: tuple[str, ...] = (*CATEGORIES, SKIP)
 ROOT_CAUSE_MAX_CHARS = 200
 RULE_MAX_CHARS = 200

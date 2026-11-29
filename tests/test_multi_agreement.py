@@ -251,3 +251,30 @@ def test_two_file_usage_still_works(files: list[Path]) -> None:
     assert code == 0, out
     assert "annotator agreement" in out
     assert "Cohen's kappa" in out
+
+
+def test_human_skips_count_like_llm_skips() -> None:
+    bob = [
+        *BOB,
+        Label(4, "o/app", 4, "skip", "", [], 0, "logs/4.log.gz", "2026-11-29", annotator="bob"),
+    ]
+    files = [
+        build_annotator("human", "labels.jsonl", HUMAN),
+        build_annotator("bob", "labels_bob.jsonl", bob),
+        build_annotator("llm-oai-qwen", "labels_llm-oai-qwen.jsonl", LLM),
+    ]
+
+    r = compute_multi_agreement(files, "human")
+
+    stats = {a.name: a for a in r.annotators}
+    assert (stats["bob"].answered, stats["bob"].skips, stats["bob"].skip_rate) == (4, 1, 0.25)
+    human_bob = r.pair("human", "bob")
+    assert human_bob is not None
+    assert (human_bob.shared, human_bob.skipped, human_bob.agreement.n) == (4, 1, 3)
+    bob_llm = r.pair("bob", "llm-oai-qwen")
+    assert bob_llm is not None
+    # job 3 skipped by the LLM, job 4 by bob: both left out of the pair's kappa
+    assert (bob_llm.shared, bob_llm.skipped, bob_llm.agreement.n) == (4, 2, 2)
+    calibration = stats["bob"].calibration
+    assert calibration is not None
+    assert sum(b.n for b in calibration.values()) == 3  # the skip is not calibrated

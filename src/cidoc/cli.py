@@ -1204,7 +1204,7 @@ def label_second_annotator(name: str | None, n: int | None, split: str, seed: in
             f" and are skipped: {', '.join(map(str, missing))}[/yellow]"
         )
     out_path = data_dir / filename
-    done = set(newest_labels(load_labels(out_path)))
+    done = {lbl.job_id for lbl in load_labels(out_path)}  # labeled or skipped
     picked = [primary[j] for j in manifest.job_ids if j in primary]
     remaining = [lbl for lbl in picked if lbl.job_id not in done]
     console.print(
@@ -1432,7 +1432,7 @@ def agreement(
     b_labels = newest_labels(load_labels(b))
     result = compute_agreement(newest_labels(load_labels(a)), b_labels)
     render_agreement(console, result, str(a), str(b), max_rows or None)
-    report_sample_progress(b, set(b_labels), "B")
+    report_sample_progress(b, {lbl.job_id for lbl in load_labels(b)}, "B")
 
 
 def report_sample_progress(labels_path: Path, labeled: set[int], who: str) -> None:

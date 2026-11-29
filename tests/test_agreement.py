@@ -389,3 +389,22 @@ def test_agreement_reports_sample_progress(env: Path, monkeypatch: pytest.Monkey
     assert code == 0, out
     assert "Sample progress: 1 of 3 jobs" in out
     assert "2 to go" in out
+
+
+def test_second_annotator_skip_is_recorded_and_resume_moves_past_it(
+    env: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    code, out = run(monkeypatch, ANNOTATE, "s" + "q")
+
+    assert code == 0, out
+    assert "Stopped: 0 labeled, 1 skipped" in out
+    saved = load_labels(env / "labels_bob.jsonl")
+    assert [(lbl.category, lbl.annotator, lbl.split) for lbl in saved] == [("skip", "bob", "test2")]
+    assert saved[0].seconds is not None
+
+    code, out = run(monkeypatch, ANNOTATE, "q")
+    assert "1 done, 2 to go" in out
+
+    code, out = run(monkeypatch, ["agreement", "--b", str(env / "labels_bob.jsonl")])
+    assert code == 0, out
+    assert "Sample progress: 1 of 3 jobs" in out  # the skip counts as done
