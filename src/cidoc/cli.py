@@ -75,7 +75,7 @@ from cidoc.eval.runner import (
 )
 from cidoc.github_client import GitHubClient
 from cidoc.labeling.agreement import compute_agreement
-from cidoc.labeling.display import render_agreement
+from cidoc.labeling.display import render_agreement, render_multi_agreement
 from cidoc.labeling.labels import (
     CATEGORIES,
     DEV_SPLIT,
@@ -100,6 +100,12 @@ from cidoc.labeling.manifest import (
     manifest_filename,
     manifest_for_labels,
     write_manifest,
+)
+from cidoc.labeling.multi_agreement import (
+    AnnotatorFile,
+    annotator_name,
+    build_annotator,
+    compute_multi_agreement,
 )
 from cidoc.labeling.session import (
     QuitRequestedError,
@@ -1378,11 +1384,45 @@ def agreement(
         Path | None,
         typer.Option("--b", help="Second annotator's labels, e.g. labels_<name>.jsonl."),
     ] = None,
+    files: Annotated[
+        list[Path] | None,
+        typer.Option(
+            "--files",
+            help="Several annotators: --files a.jsonl b.jsonl c.jsonl (or --files repeated).",
+        ),
+    ] = None,
+    more: Annotated[
+        list[Path] | None,
+        typer.Argument(hidden=True, help="Further files after --files."),
+    ] = None,
+    main_file: Annotated[
+        Path | None,
+        typer.Option(
+            "--main",
+            help="With --files: the human file calibration is measured against"
+            " (default: labels.jsonl if given, else the first file).",
+        ),
+    ] = None,
     max_rows: Annotated[int, typer.Option(min=0, help="Max disagreements to list (0 = all).")] = 0,
 ) -> None:
-    """Inter-annotator agreement: Cohen's kappa, raw and per-category agreement, confusions."""
+    """Inter-annotator agreement.
+
+    Two files (--a/--b): Cohen's kappa, raw and per-category agreement, confusions.
+    Several (--files): pairwise kappa matrix, skip rates, self-consistency of repeats
+    (Fleiss' kappa) and confidence calibration against the main file.
+    """
+    paths = [*(files or []), *(more or [])]
+    if paths:
+        if a is not None or b is not None:
+            console.print("[red]Use --files or --a/--b, not both.[/red]")
+            raise typer.Exit(2)
+        multi_agreement(paths, main_file, max_rows or None)
+        return
+    if main_file is not None:
+        console.print("[red]--main applies to --files.[/red]")
+        raise typer.Exit(2)
     if b is None:
-        console.print("[red]Give --b, the second annotator's labels file.[/red]")
+        console.print("[red]Give --b, the second annotator's labels file (or --files).[/red]")
         raise typer.Exit(2)
     a = a if a is not None else get_settings().data_dir / LABELS_FILENAME
     for path in (a, b):
@@ -1392,21 +1432,58 @@ def agreement(
     b_labels = newest_labels(load_labels(b))
     result = compute_agreement(newest_labels(load_labels(a)), b_labels)
     render_agreement(console, result, str(a), str(b), max_rows or None)
-    manifest_path = manifest_for_labels(b)
-    if manifest_path is not None and manifest_path.exists():
-        try:
-            manifest = load_manifest(manifest_path)
-        except ManifestError as exc:
-            console.print(f"[yellow]{exc}[/yellow]")
-            return
-        finished = sum(j in b_labels for j in manifest.job_ids)
-        total = len(manifest.job_ids)
-        line = f"Sample progress: {finished} of {total} jobs in {manifest_path} labeled by B"
-        if finished < total:
-            line += (
-                f" ({total - finished} to go: rerun cidoc label --annotator {manifest.annotator})"
-            )
-        console.print(line + ".")
+    report_sample_progress(b, set(b_labels), "B")
+
+
+def report_sample_progress(labels_path: Path, labeled: set[int], who: str) -> None:
+    """How many jobs of the annotator's sample manifest (if any) it has labeled."""
+    manifest_path = manifest_for_labels(labels_path)
+    if manifest_path is None or not manifest_path.exists():
+        return
+    try:
+        manifest = load_manifest(manifest_path)
+    except ManifestError as exc:
+        console.print(f"[yellow]{exc}[/yellow]")
+        return
+    finished = sum(j in labeled for j in manifest.job_ids)
+    total = len(manifest.job_ids)
+    line = f"Sample progress: {finished} of {total} jobs in {manifest_path} labeled by {who}"
+    if finished < total:
+        line += f" ({total - finished} to go: rerun cidoc label --annotator {manifest.annotator})"
+    console.print(line + ".")
+
+
+def multi_agreement(paths: list[Path], main_file: Path | None, max_rows: int | None) -> None:
+    if len(paths) < 2:
+        console.print("[red]--files needs at least two label files.[/red]")
+        raise typer.Exit(2)
+    if len({p.resolve() for p in paths}) < len(paths):
+        console.print("[red]--files lists the same file twice.[/red]")
+        raise typer.Exit(2)
+    for path in paths:
+        if not path.exists():
+            console.print(f"[red]{path} does not exist.[/red]")
+            raise typer.Exit(2)
+    if main_file is None:
+        main_file = next((p for p in paths if p.name == LABELS_FILENAME), paths[0])
+    elif main_file.resolve() not in {p.resolve() for p in paths}:
+        console.print(f"[red]--main {main_file} is not one of --files.[/red]")
+        raise typer.Exit(2)
+
+    loaded: list[AnnotatorFile] = []
+    main_name = ""
+    taken: set[str] = set()
+    for path in paths:
+        name = annotator_name(path.name)
+        if name in taken:  # same file name in two directories
+            name = f"{name}#{len(loaded) + 1}"
+        taken.add(name)
+        loaded.append(build_annotator(name, str(path), load_labels(path)))
+        if path.resolve() == main_file.resolve():
+            main_name = name
+    render_multi_agreement(console, compute_multi_agreement(loaded, main_name), max_rows)
+    for path, annotator_file in zip(paths, loaded, strict=True):
+        report_sample_progress(path, set(annotator_file.primary), annotator_file.name)
 
 
 @app.command("annotate-llm")

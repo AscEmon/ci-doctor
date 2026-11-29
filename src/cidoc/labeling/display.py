@@ -5,7 +5,8 @@ from rich.table import Table
 from rich.text import Text
 
 from cidoc.labeling.agreement import Agreement
-from cidoc.labeling.labels import CATEGORY_KEYS
+from cidoc.labeling.labels import CATEGORY_KEYS, CONFIDENCE_LEVELS
+from cidoc.labeling.multi_agreement import MultiAgreement
 from cidoc.logview import FocusView, LogView, NumberedLine
 
 KEY_OF = {category: key for key, category in CATEGORY_KEYS.items()}
@@ -132,3 +133,109 @@ def render_focus_view(console: Console, view: FocusView) -> None:
     if view.hidden_after_cleanup:
         note += f"; {view.hidden_after_cleanup} after 'Post job cleanup.' hidden"
     console.print(Text(f"   ({note}; press f for the full view)", style="dim"))
+
+
+def _kappa(value: float | None) -> str:
+    return "—" if value is None else f"{value:.3f}"
+
+
+def render_multi_agreement(
+    console: Console, result: MultiAgreement, max_rows: int | None = None
+) -> None:
+    """Annotators, pairwise kappa matrix, pair details, self-consistency, calibration,
+    then the disagreements of each pair."""
+    names = [a.name for a in result.annotators]
+
+    people = Table(title="annotators", title_justify="left")
+    for column in ("annotator", "file", "family", "answered", "skips", "skip rate"):
+        people.add_column(
+            column,
+            justify="right" if column in ("answered", "skips", "skip rate") else "left",
+            overflow="fold",
+        )
+    for a in result.annotators:
+        name = f"{a.name} (main)" if a.name == result.main else a.name
+        people.add_row(
+            name, a.path, a.model_family or "—", str(a.answered), str(a.skips), _pct(a.skip_rate)
+        )
+    console.print(people)
+
+    matrix = Table(
+        title="pairwise Cohen's kappa (raw agreement), skips excluded", title_justify="left"
+    )
+    matrix.add_column("")
+    for name in names:
+        matrix.add_column(name, justify="right", overflow="fold")
+    for row in names:
+        cells = []
+        for col in names:
+            pair = result.pair(row, col) if row != col else None
+            if pair is None:
+                cells.append(Text("·", style="dim"))
+            else:
+                cells.append(Text(f"{_kappa(pair.agreement.kappa)} ({_pct(pair.agreement.raw)})"))
+        matrix.add_row(row, *cells)
+    console.print(matrix)
+
+    pairs = Table(title="pairs", title_justify="left")
+    for column in ("A", "B", "both answered", "skipped by either", "compared", "raw", "kappa"):
+        pairs.add_column(column, justify="left" if column in ("A", "B") else "right")
+    for p in result.pairs:
+        pairs.add_row(
+            p.a,
+            p.b,
+            str(p.shared),
+            str(p.skipped),
+            str(p.agreement.n),
+            _pct(p.agreement.raw),
+            _kappa(p.agreement.kappa),
+        )
+    console.print(pairs)
+
+    consistent = [(a.name, a.consistency) for a in result.annotators if a.consistency]
+    if consistent:
+        table = Table(title="self-consistency across repeats", title_justify="left")
+        for column in ("annotator", "repeats", "jobs", "all repeats agree", "Fleiss' kappa"):
+            table.add_column(column, justify="left" if column == "annotator" else "right")
+        for name, c in consistent:
+            table.add_row(
+                name,
+                str(c.repeats),
+                str(c.items),
+                f"{_pct(c.all_agree_rate)} ({c.all_agree}/{c.items})",
+                _kappa(c.fleiss_kappa),
+            )
+        console.print(table)
+
+    calibrated = [(a.name, a.calibration) for a in result.annotators if a.calibration]
+    if calibrated:
+        table = Table(
+            title=f"confidence calibration: agreement with {result.main}", title_justify="left"
+        )
+        table.add_column("annotator")
+        for level in CONFIDENCE_LEVELS:
+            table.add_column(f"confidence {level}", justify="right")
+        for name, buckets in calibrated:
+            table.add_row(
+                name,
+                *(
+                    f"{_pct(b.rate)} ({b.agreed}/{b.n})"
+                    for b in (buckets[level] for level in CONFIDENCE_LEVELS)
+                ),
+            )
+        console.print(table)
+
+    for p in result.pairs:
+        found = p.agreement.disagreements
+        if not found:
+            continue
+        shown = found[:max_rows] if max_rows else found
+        more = f" (first {len(shown)})" if len(shown) < len(found) else ""
+        noun = "disagreement" if len(found) == 1 else "disagreements"
+        console.print(Text(f"{p.a} vs {p.b}: {len(found)} {noun}{more}", style="bold"))
+        for d in shown:
+            line = Text(f"  job {d.job_id}  ", style="bold")
+            line.append(f"{p.a}: {d.a.category} ({d.a.confidence})", style="cyan")
+            line.append("  ")
+            line.append(f"{p.b}: {d.b.category} ({d.b.confidence})", style="magenta")
+            console.print(line, soft_wrap=True)
