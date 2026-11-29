@@ -11,6 +11,7 @@ from typing import Any
 import pytest
 from pydantic import BaseModel, SecretStr
 
+from cidoc.annotator.schema import ANNOTATION_SCHEMA, LenientAnnotation
 from cidoc.config import MissingOAIBaseUrlError, Settings
 from cidoc.llm.base import LLMError, RateLimitedError, ServerUnavailableError
 from cidoc.llm.factory import create_provider
@@ -445,3 +446,22 @@ def test_truncation_is_checked_on_the_json_mode_retry_too(server: FakeServer) ->
 
     with pytest.raises(PromptTruncatedError):
         provider(server, structured="json_object").generate_structured("s", LONG_USER, SCHEMA)
+
+
+def test_json_mode_lenient_model_accepts_long_evidence_without_a_retry(
+    server: FakeServer,
+) -> None:
+    long_evidence = {
+        "category": "other",
+        "root_cause": "x: y",
+        "evidence_lines": list(range(1, 13)),
+        "confidence": 2,
+        "rule": "Q14 other",
+    }
+    server.replies = [completion(json.dumps(long_evidence), prompt_tokens=1000)]
+
+    provider(server, structured="json_object").generate_structured(
+        "s", "u", ANNOTATION_SCHEMA, model_type=LenientAnnotation
+    )
+
+    assert len(server.received) == 1

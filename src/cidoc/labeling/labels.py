@@ -124,6 +124,8 @@ class Label:
     """LLM annotator only: the model's family (gemini, qwen, llama, ...), for reporting."""
     seconds: float | None = None
     """Second annotator only: seconds from showing the job to the answer (label or skip)."""
+    warnings: list[str] | None = None
+    """LLM annotator only: what was changed to accept its answer (e.g. evidence lines cut)."""
 
 
 def label_from_record(record: dict[str, Any]) -> Label:

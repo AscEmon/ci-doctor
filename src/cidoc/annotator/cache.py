@@ -11,7 +11,7 @@ import hashlib
 import json
 import os
 import tempfile
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -44,8 +44,10 @@ class CachedAnswer:
     """None when the answer failed validation; `failure` says why."""
     failure: str | None
     text: str
-    """The raw answer, kept for inspection."""
+    """The raw answer: kept for inspection and for parsing again under a new rule."""
     usage: Usage
+    warnings: list[str] = field(default_factory=list)
+    """What was changed to accept the answer (e.g. evidence lines dropped)."""
 
 
 class AnnotationCache:
@@ -69,6 +71,7 @@ class AnnotationCache:
                 failure=entry["failure"],
                 text=entry["text"],
                 usage=Usage(**entry["usage"]),
+                warnings=list(entry.get("warnings") or []),  # absent in older entries
             )
         except (OSError, ValueError, KeyError, TypeError, ValidationError):
             return None
@@ -83,6 +86,7 @@ class AnnotationCache:
             "failure": answer.failure,
             "text": answer.text,
             "usage": asdict(answer.usage),
+            "warnings": answer.warnings,
         }
         fd, tmp = tempfile.mkstemp(dir=self.directory, suffix=".tmp")
         try:

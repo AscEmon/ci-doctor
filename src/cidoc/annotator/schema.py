@@ -85,6 +85,27 @@ class Annotation(BaseModel):
         return self
 
 
+class LenientAnnotation(Annotation):
+    """Annotation with any number of evidence lines: what an answer may contain before
+    cap_evidence keeps the first EVIDENCE_MAX. Used to check JSON-mode answers, so a
+    long evidence list does not cost a retry."""
+
+    evidence_lines: list[PositiveInt]
+
+
+def cap_evidence(data: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
+    """`data` with at most EVIDENCE_MAX evidence lines (the first ones, in the order given),
+    and a warning when some were dropped. Anything else is left for validation."""
+    lines = data.get("evidence_lines")
+    if not isinstance(lines, list) or len(lines) <= EVIDENCE_MAX:
+        return data, []
+    warning = (
+        f"evidence_lines had {len(lines)} entries; kept the first {EVIDENCE_MAX}"
+        f" {lines[:EVIDENCE_MAX]}"
+    )
+    return {**data, "evidence_lines": lines[:EVIDENCE_MAX]}, [warning]
+
+
 class EvidenceError(ValueError):
     """Evidence lines the annotator was not shown."""
 

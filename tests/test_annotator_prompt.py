@@ -27,7 +27,12 @@ from cidoc.annotator.request import (
     parse_annotation,
     request_annotation,
 )
-from cidoc.annotator.schema import ANNOTATION_SCHEMA, ANNOTATOR_CATEGORIES, Annotation
+from cidoc.annotator.schema import (
+    ANNOTATION_SCHEMA,
+    ANNOTATOR_CATEGORIES,
+    Annotation,
+    LenientAnnotation,
+)
 from cidoc.labeling.labels import CATEGORIES
 from cidoc.labeling.session import Candidate, header_rows, render_header
 from cidoc.llm.base import StructuredResponse, Usage
@@ -272,7 +277,7 @@ def structured(text: str, complete: bool = True, finish: str = "stop") -> Struct
 def test_parse_annotation_checks_evidence_was_shown() -> None:
     item = build_annotator_prompt(GUIDELINE).build(candidate(), LOG)
 
-    assert parse_annotation(structured(json.dumps(VALID)), item).evidence_lines == [36]
+    assert parse_annotation(structured(json.dumps(VALID)), item).annotation.evidence_lines == [36]
     with pytest.raises(InvalidAnnotationError, match=r"evidence_lines \[3\] were not"):
         parse_annotation(structured(json.dumps({**VALID, "evidence_lines": [3]})), item)
 
@@ -330,4 +335,46 @@ def test_request_passes_the_annotation_model_to_the_oai_provider(
 
     request_annotation(oai, prompt, prompt.build(candidate(), LOG))
 
-    assert seen["model_type"] is Annotation
+    assert seen["model_type"] is LenientAnnotation
+    assert issubclass(LenientAnnotation, Annotation)
+
+
+# --- lenient evidence_lines ----------------------------------------------------------
+
+
+def test_more_than_four_evidence_lines_keeps_the_first_four_with_a_warning() -> None:
+    item = build_annotator_prompt(GUIDELINE).build(candidate(), LOG)
+    shown = sorted(item.excerpt.shown_lines)
+    twelve = [36, *shown[:11]]  # in the order given, not sorted
+
+    parsed = parse_annotation(structured(json.dumps({**VALID, "evidence_lines": twelve})), item)
+
+    assert parsed.annotation.evidence_lines == twelve[:4]
+    assert parsed.warnings == [f"evidence_lines had 12 entries; kept the first 4 {twelve[:4]}"]
+    assert parse_annotation(structured(json.dumps(VALID)), item).warnings == []
+
+
+def test_kept_evidence_lines_must_still_have_been_shown() -> None:
+    item = build_annotator_prompt(GUIDELINE).build(candidate(), LOG)
+
+    with pytest.raises(InvalidAnnotationError, match=r"evidence_lines \[3\] were not"):
+        parse_annotation(
+            structured(json.dumps({**VALID, "evidence_lines": [36, 3, 36, 36, 36]})), item
+        )
+    # Unseen lines among the dropped ones do not matter: they are not used.
+    ok = {**VALID, "evidence_lines": [36, 36, 36, 36, 3, 2, 1]}
+    assert parse_annotation(structured(json.dumps(ok)), item).annotation.evidence_lines == [36] * 4
+
+
+def test_annotation_model_itself_stays_strict() -> None:
+    with pytest.raises(ValidationError):
+        Annotation.model_validate({**VALID, "evidence_lines": [1, 2, 3, 4, 5]})
+    assert LenientAnnotation.model_validate({**VALID, "evidence_lines": list(range(1, 13))})
+
+
+def test_schema_sent_to_the_model_is_unchanged() -> None:
+    assert ANNOTATION_SCHEMA["properties"]["evidence_lines"] == {
+        "type": "array",
+        "items": {"type": "integer"},
+        "description": "1 to 4 log line numbers (the N in 'LN|').",
+    }

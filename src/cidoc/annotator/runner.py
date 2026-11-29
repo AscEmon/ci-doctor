@@ -10,7 +10,7 @@ import json
 import os
 import re
 from collections.abc import Callable, Iterable
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
 
@@ -21,7 +21,7 @@ from cidoc.annotator.request import InvalidAnnotationError, parse_annotation, re
 from cidoc.annotator.schema import Annotation
 from cidoc.labeling.labels import LABELS_FILENAME, Label, load_labels
 from cidoc.labeling.session import Candidate
-from cidoc.llm.base import LLMError, LLMProvider
+from cidoc.llm.base import LLMError, LLMProvider, StructuredResponse
 from cidoc.llm.openai_compat import PromptTruncatedError
 
 LLM_PREFIX = "llm-"
@@ -205,6 +205,8 @@ def plan_annotation(
                 continue
             item, key = _item_key(prompt, task, model, repeat)
             hit = cache.get(key)
+            if hit is not None:
+                hit = reparse_cached(hit, item)
             if hit is not None and not (retry_invalid and hit.annotation is None):
                 cached += 1
             else:
@@ -212,40 +214,71 @@ def plan_annotation(
     return AnnotationPlan(calls, cached, already)
 
 
+def reparse_cached(hit: CachedAnswer, item: AnnotatorInput) -> CachedAnswer:
+    """A cached invalid answer parsed again with the current rules, from its raw text.
+
+    Lets a more lenient rule (e.g. capping evidence lines) accept old answers without a
+    new model call. Incomplete answers and entries without raw text stay invalid
+    (--retry-invalid re-asks them). Valid answers are returned unchanged.
+    """
+    if hit.annotation is not None or not hit.text:
+        return hit
+    if (hit.failure or "").startswith("incomplete answer"):
+        return hit
+    response = StructuredResponse(hit.text, True, "stop", None, hit.usage)
+    try:
+        parsed = parse_annotation(response, item)
+    except InvalidAnnotationError as exc:
+        return replace(hit, failure=str(exc))
+    return CachedAnswer(parsed.annotation, None, hit.text, hit.usage, parsed.warnings)
+
+
+def _meta(
+    ctx: RunContext, task: AnnotationTask, repeat: int, item: AnnotatorInput
+) -> dict[str, object]:
+    return {
+        "prompt_version": ctx.prompt.version,
+        "job_id": task.candidate.job_id,
+        "model": ctx.provider.model,
+        "repeat": repeat,
+        "input_hash": input_hash(item.user),
+    }
+
+
 def _ask(ctx: RunContext, task: AnnotationTask, repeat: int) -> tuple[CachedAnswer, bool]:
     """(answer, from_cache). Raises LLMError (not cached) or BudgetExceededError."""
     item, key = _item_key(ctx.prompt, task, ctx.provider.model, repeat)
     if not ctx.refresh:
         hit = ctx.cache.get(key)
-        if hit is not None and not (ctx.retry_invalid and hit.annotation is None):
-            return hit, True
+        if hit is not None:
+            reparsed = reparse_cached(hit, item)
+            if reparsed.annotation is not None and hit.annotation is None:
+                ctx.cache.put(key, reparsed, _meta(ctx, task, repeat, item))  # now valid
+            if not (ctx.retry_invalid and reparsed.annotation is None):
+                return reparsed, True
     if ctx.guard is not None:
         ctx.guard.check(estimate_call(ctx.prompt.system, item.user))
     response = request_annotation(ctx.provider, ctx.prompt, item)
     if ctx.guard is not None:
         ctx.guard.charge(response)
-    annotation: Annotation | None = None
-    failure: str | None = None
     try:
-        annotation = parse_annotation(response, item)
+        parsed = parse_annotation(response, item)
+        answer = CachedAnswer(
+            parsed.annotation, None, response.text, response.usage, parsed.warnings
+        )
     except InvalidAnnotationError as exc:
-        failure = str(exc)
-    answer = CachedAnswer(annotation, failure, response.text, response.usage)
-    ctx.cache.put(
-        key,
-        answer,
-        {
-            "prompt_version": ctx.prompt.version,
-            "job_id": task.candidate.job_id,
-            "model": ctx.provider.model,
-            "repeat": repeat,
-            "input_hash": input_hash(item.user),
-        },
-    )
+        answer = CachedAnswer(None, str(exc), response.text, response.usage)
+    ctx.cache.put(key, answer, _meta(ctx, task, repeat, item))
     return answer, False
 
 
-def to_label(ctx: RunContext, task: AnnotationTask, repeat: int, a: Annotation) -> Label:
+def to_label(
+    ctx: RunContext,
+    task: AnnotationTask,
+    repeat: int,
+    a: Annotation,
+    warnings: list[str] | None = None,
+) -> Label:
     c = task.candidate
     return Label(
         job_id=c.job_id,
@@ -263,6 +296,7 @@ def to_label(ctx: RunContext, task: AnnotationTask, repeat: int, a: Annotation) 
         prompt_version=ctx.prompt.version,
         rule=a.rule,
         model_family=model_family(ctx.provider.model),
+        warnings=warnings or None,
     )
 
 
@@ -313,10 +347,15 @@ def run_annotation(
                     on_item(task, repeat, f"invalid: {reason}")
                 continue
             append_llm_label(
-                ctx.out_path, ctx.data_dir, to_label(ctx, task, repeat, answer.annotation)
+                ctx.out_path,
+                ctx.data_dir,
+                to_label(ctx, task, repeat, answer.annotation, answer.warnings),
             )
             summary.labeled += 1
             summary.cached += cached
             if on_item:
-                on_item(task, repeat, answer.annotation.category + (" (cached)" if cached else ""))
+                note = (" (cached)" if cached else "") + "".join(
+                    f"; warning: {w}" for w in answer.warnings
+                )
+                on_item(task, repeat, answer.annotation.category + note)
     return summary

@@ -11,7 +11,7 @@ import pytest
 
 from cidoc.analyze.costguard import BudgetExceededError, CostGuard
 from cidoc.analyze.prompt import GUIDELINE_PATH
-from cidoc.annotator.cache import AnnotationCache, annotation_key
+from cidoc.annotator.cache import AnnotationCache, CachedAnswer, annotation_key, input_hash
 from cidoc.annotator.fix import fetch_fix_summary, load_fix_shas
 from cidoc.annotator.prompt import HEADER_LAYOUT, FixSummary, build_annotator_prompt
 from cidoc.annotator.runner import (
@@ -437,3 +437,70 @@ def test_truncated_prompt_is_invalid_charged_and_not_cached(data_dir: Path) -> N
     again = run_annotation(ctx, [task(1)], repeats=1)
     assert provider.calls == 2  # asked again, not served from cache
     assert (again.labeled, again.failures) == (1, [])
+
+
+# --- lenient evidence_lines: cached invalid answers are parsed again ---------------------
+
+TWELVE = {**ANSWER, "evidence_lines": [2, 1, 3, 2, 1, 3, 2, 1, 3, 2, 1, 3]}
+
+
+def cache_old_invalid(ctx: RunContext, job_id: int, text: str, failure: str) -> str:
+    """An entry as the strict rule cached it: invalid, with the raw answer kept."""
+    item = ctx.prompt.build(candidate(job_id), LOG)
+    key = annotation_key(ctx.prompt.version, job_id, "fake-model", 0, input_hash(item.user))
+    ctx.cache.put(key, CachedAnswer(None, failure, text, Usage(1000, 100, 0.1)), {})
+    return key
+
+
+def test_cached_invalid_answer_is_reparsed_into_a_valid_label(data_dir: Path) -> None:
+    provider = FakeProvider()
+    ctx = context(data_dir, provider)
+    key = cache_old_invalid(
+        ctx, 1, json.dumps(TWELVE), "schema mismatch: evidence_lines: List should have at most 4"
+    )
+    plan = plan_annotation(PROMPT, ctx.cache, "fake-model", ctx.out_path, data_dir, [task(1)], 1)
+    assert (len(plan.calls), plan.cached) == (0, 1)  # the dry run sees it as free
+
+    summary = run_annotation(ctx, [task(1)], repeats=1)
+
+    assert provider.calls == 0  # no new model call
+    assert (summary.labeled, summary.cached, summary.failures) == (1, 1, [])
+    label = load_labels(ctx.out_path)[0]
+    assert label.evidence_lines == [2, 1, 3, 2]
+    assert label.warnings == ["evidence_lines had 12 entries; kept the first 4 [2, 1, 3, 2]"]
+    entry = ctx.cache.get(key)
+    assert entry is not None and entry.annotation is not None  # cache updated to valid
+    assert entry.warnings == label.warnings
+
+
+def test_cached_invalid_without_raw_text_needs_retry_invalid(data_dir: Path) -> None:
+    provider = FakeProvider()
+    ctx = context(data_dir, provider)
+    cache_old_invalid(ctx, 1, "", "schema mismatch: evidence_lines: too long")
+
+    still = run_annotation(ctx, [task(1)], repeats=1)
+    assert (provider.calls, still.labeled) == (0, 0)
+
+    retry = RunContext(**{**ctx.__dict__, "retry_invalid": True})
+    again = run_annotation(retry, [task(1)], repeats=1)
+    assert (provider.calls, again.labeled) == (1, 1)
+
+
+def test_cached_incomplete_answer_is_not_reparsed(data_dir: Path) -> None:
+    provider = FakeProvider()
+    ctx = context(data_dir, provider)
+    cache_old_invalid(ctx, 1, json.dumps(ANSWER), "incomplete answer (length)")
+
+    summary = run_annotation(ctx, [task(1)], repeats=1)
+
+    assert (provider.calls, summary.labeled) == (0, 0)
+    assert summary.failures[0].reason == "incomplete answer (length)"
+
+
+def test_new_answer_with_twelve_lines_is_labeled_with_a_warning(data_dir: Path) -> None:
+    ctx = context(data_dir, FakeProvider([json.dumps(TWELVE)]))
+
+    run_annotation(ctx, [task(1)], repeats=1)
+
+    label = load_labels(ctx.out_path)[0]
+    assert (label.evidence_lines, len(label.warnings or [])) == ([2, 1, 3, 2], 1)
