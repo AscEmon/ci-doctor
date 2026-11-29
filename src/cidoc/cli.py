@@ -109,12 +109,14 @@ from cidoc.labeling.multi_agreement import (
     compute_multi_agreement,
 )
 from cidoc.labeling.session import (
+    Candidate,
     QuitRequestedError,
     ViewToggle,
     candidate_for_label,
     cap_per_run,
     count_unlabeled_over_redacted,
     edit_one,
+    label_one,
     load_candidates,
     pick_stratified,
     render_header,
@@ -1258,14 +1260,18 @@ def label_edit(
         bool, typer.Option("--last", help="Edit the most recently written label.")
     ] = False,
 ) -> None:
-    """Change a label's category, root cause, evidence or confidence (Enter keeps each)."""
+    """Change a label's category, root cause, evidence or confidence (Enter keeps each).
+
+    A job whose newest record is a skip can be opened by its id (not with --last) and
+    turned into a label: every field is asked for, as when labeling.
+    """
     if (job_id is None) == (not last):
         console.print("[red]Give a job id or --last (not both).[/red]")
         raise typer.Exit(2)
     data_dir = get_settings().data_dir
     labels_path = data_dir / LABELS_FILENAME
     try:
-        stored = find_label(labels_path, None if last else job_id)
+        stored = find_label(labels_path, None if last else job_id, include_skips=not last)
     except LabelNotFoundError as exc:
         console.print(f"[red]{exc}[/red]")
         raise typer.Exit(1) from None
@@ -1305,6 +1311,8 @@ def edit_stored_label(
     views = ViewToggle(console, full, build_focus_view(text, candidate.failed_steps))
     render_header(console, candidate, index, total)
     views.render()
+    if current.category == SKIP_CATEGORY:
+        return label_skipped(labels_path, stored, candidate, full.total_lines, views)
     console.print(
         f"[bold]Editing label for job {current.job_id}[/bold]"
         f" (labeled {current.labeled_at}). Enter keeps the current value."
@@ -1318,6 +1326,47 @@ def edit_stored_label(
     record = {**stored.record, **changes, "edited_at": datetime.now(UTC).isoformat()}
     replace_label_line(labels_path, stored.line_index, record)
     console.print(f"Saved: changed {', '.join(changed)} for job {current.job_id}.")
+    return "saved"
+
+
+def label_skipped(
+    labels_path: Path,
+    stored: StoredLabel,
+    candidate: Candidate,
+    total_lines: int,
+    views: ViewToggle,
+) -> EditOutcome:
+    """Replace a skip record with a label, asking every field as `cidoc label` does (no hint).
+
+    Skipping again leaves the record unchanged.
+    """
+    current = stored.label
+    console.print(
+        f"[bold]Job {current.job_id} was skipped[/bold] ({current.labeled_at})."
+        " Label it now, or press s to keep the skip."
+    )
+    now = datetime.now(UTC)
+    label = label_one(
+        console, typer.getchar, console.input, candidate, total_lines, now, views, None,
+        current.split,
+    )  # fmt: skip
+    if label is None:
+        console.print("Still skipped; record unchanged.")
+        return "unchanged"
+    record = {
+        **stored.record,
+        "category": label.category,
+        "root_cause": label.root_cause,
+        "evidence_lines": label.evidence_lines,
+        "confidence": label.confidence,
+        "hint": None,
+        "hint_accepted": None,
+        "annotator": None,  # a normal label now, no longer the main labeler's skip record
+        "seconds": None,
+        "edited_at": now.isoformat(),
+    }
+    replace_label_line(labels_path, stored.line_index, record)
+    console.print(f"Saved: job {current.job_id} labeled {label.category} (was skipped).")
     return "saved"
 
 

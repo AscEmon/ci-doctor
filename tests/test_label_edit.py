@@ -1,6 +1,7 @@
 import gzip
 import json
 from collections.abc import Iterator
+from dataclasses import asdict
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -16,6 +17,7 @@ from cidoc.labeling.labels import (
     find_label,
     load_labels,
     replace_label_line,
+    skip_record,
 )
 from cidoc.miner.discover import RepoInfo, save_repo
 from cidoc.miner.runs import FailedJob, insert_failure
@@ -351,3 +353,76 @@ def test_review_with_nothing_to_review(review_env: Path, monkeypatch: pytest.Mon
 
     assert code == 0
     assert "No dev labels in those categories." in out
+
+
+# --- turning a skip into a label -----------------------------------------------------
+
+
+def skip_line(job_id: int) -> str:
+    skip = skip_record(
+        job_id, "o/a", job_id, f"logs/o__a/{job_id}.log.gz", "2026-11-29", "dev", "main", 4.0
+    )
+    return json.dumps(asdict(skip)) + "\n"
+
+
+@pytest.fixture
+def skipped(env: Path) -> Path:
+    """Job 11 labeled (dev), job 12 skipped by the main labeler."""
+    (env / "labels.jsonl").write_text(
+        json.dumps(record(11, split="dev")) + "\n" + skip_line(12), encoding="utf-8"
+    )
+    return env
+
+
+def test_edit_turns_a_skip_into_a_label_that_eval_scores(
+    skipped: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    before = lines(skipped)
+    eval_before = CliRunner().invoke(app, ["eval", "--model", "regex-baseline", "--split", "dev"])
+    assert "[1/1] job 11" in eval_before.output  # the skip is not scored
+    assert "job 12" not in eval_before.output
+
+    # category 4 (dart_compile), root cause, evidence 5, confidence 3.
+    code, out = edit(monkeypatch, ["12"], "43", "missing import in main.dart\n5\n")
+
+    assert code == 0, out
+    assert "Job 12 was skipped" in out
+    assert "line 10" in out  # the log is shown
+    assert "Saved: job 12 labeled dart_compile (was skipped)" in out
+    after = lines(skipped)
+    assert after[0] == before[0]  # other lines byte for byte
+    assert len(after) == 2
+    edited = json.loads(after[1])
+    assert {k: edited[k] for k in ("job_id", "category", "root_cause", "evidence_lines")} == {
+        "job_id": 12,
+        "category": "dart_compile",
+        "root_cause": "missing import in main.dart",
+        "evidence_lines": [5],
+    }
+    assert (edited["confidence"], edited["annotator"], edited["seconds"]) == (3, None, None)
+    assert (edited["split"], edited["hint"]) == ("dev", None)
+    assert edited["edited_at"] is not None
+    assert all(json.loads(line)["category"] != "skip" for line in after)
+
+    eval_after = CliRunner().invoke(app, ["eval", "--model", "regex-baseline", "--split", "dev"])
+    assert eval_after.exit_code == 0, eval_after.output
+    assert "[1/2] job 11" in eval_after.output
+    assert "[2/2] job 12" in eval_after.output  # now scored
+
+
+def test_skipping_again_keeps_the_skip(skipped: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    before = lines(skipped)
+
+    code, out = edit(monkeypatch, ["12"], "s")
+
+    assert code == 0, out
+    assert "Still skipped; record unchanged." in out
+    assert lines(skipped) == before
+
+
+def test_last_still_passes_over_skips(skipped: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    code, out = edit(monkeypatch, ["--last"], "\r\r", "\n\n")
+
+    assert code == 0, out
+    assert "Editing label for job 11" in out
+    assert "was skipped" not in out

@@ -239,11 +239,11 @@ class StoredLabel:
         return label_from_record(self.record)
 
 
-def find_label(path: Path, job_id: int | None = None) -> StoredLabel:
+def find_label(path: Path, job_id: int | None = None, include_skips: bool = False) -> StoredLabel:
     """The newest label for `job_id`, or the newest label overall when job_id is None.
 
-    Skip records are not labels and are never returned. Raises LabelNotFoundError if
-    there is none.
+    Skip records are passed over unless `include_skips` (for turning a skip into a label
+    with `label edit <job_id>`). Raises LabelNotFoundError if there is none.
     """
     if not path.exists():
         raise LabelNotFoundError(f"no labels yet ({path} does not exist)")
@@ -256,7 +256,7 @@ def find_label(path: Path, job_id: int | None = None) -> StoredLabel:
                 continue
             if not isinstance(record, dict) or "job_id" not in record:
                 continue
-            if record.get("category") == SKIP_CATEGORY:
+            if record.get("category") == SKIP_CATEGORY and not include_skips:
                 continue
             if job_id is None or record["job_id"] == job_id:
                 found = StoredLabel(index, record)
