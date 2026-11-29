@@ -80,6 +80,7 @@ from cidoc.labeling.labels import (
     CATEGORIES,
     DEV_SPLIT,
     LABELS_FILENAME,
+    SKIP_CATEGORY,
     SPLITS,
     TEST2_SPLIT,
     LabelNotFoundError,
@@ -806,7 +807,11 @@ def mine_prune(
             for name, reason in plan.repos:
                 console.print(f"  {name} ({reason})")
 
-        labeled = {lbl.job_id for lbl in load_labels(data_dir / LABELS_FILENAME)}
+        labeled = {
+            lbl.job_id
+            for lbl in load_labels(data_dir / LABELS_FILENAME)
+            if lbl.category != SKIP_CATEGORY
+        }
         pruned_labeled = sum(f.job_id in labeled for f in plan.failures)
         if pruned_labeled:
             console.print(
@@ -1097,10 +1102,13 @@ def label(
     def warn_bad_line(lineno: int) -> None:
         console.print(f"[yellow]ignoring unreadable line {lineno} in {labels_path}[/yellow]")
 
-    existing = load_labels(labels_path, on_bad_line=warn_bad_line)
+    records = load_labels(labels_path, on_bad_line=warn_bad_line)
+    # Skip records keep a job from being offered again; only labels count for sampling.
+    existing = [lbl for lbl in records if lbl.category != SKIP_CATEGORY]
+    skipped_before = len(records) - len(existing)
     conn = open_db()
     try:
-        labeled_ids = {lbl.job_id for lbl in existing}
+        labeled_ids = {lbl.job_id for lbl in records}
         candidates = load_candidates(conn, labeled_ids, include_over_redacted)
         hidden = 0 if include_over_redacted else count_unlabeled_over_redacted(conn, labeled_ids)
     finally:
@@ -1124,7 +1132,8 @@ def label(
     if len(candidates) < unlabeled:
         capped = f" ({len(candidates)} eligible at {max_per_run} per run)"
     console.print(
-        f"{len(existing)} labeled so far; {unlabeled} unlabeled{capped}; picked {len(picks)}."
+        f"{len(existing)} labeled and {skipped_before} skipped so far; {unlabeled}"
+        f" unlabeled{capped}; picked {len(picks)}."
         f" New labels go to the {split} split."
     )
     result = run_session(
@@ -1140,7 +1149,8 @@ def label(
     status = "Stopped" if result.quit else "Done"
     console.print(
         f"{status}: {result.labeled} labeled, {result.skipped} skipped "
-        f"({len(existing) + result.labeled} total in {labels_path}). Run again to resume."
+        f"({len(existing) + result.labeled} labels total in {labels_path}; skips are recorded"
+        " and not offered again). Run again to resume."
     )
 
 

@@ -19,6 +19,7 @@ from cidoc.labeling.labels import (
     CATEGORY_HINTS,
     CATEGORY_KEYS,
     CONFIDENCE_LEVELS,
+    MAIN_ANNOTATOR,
     TEST2_SPLIT,
     Label,
     append_label,
@@ -406,11 +407,12 @@ def run_session(
 ) -> SessionResult:
     """Label each pick in turn, appending to `labels_path`.
 
-    With `annotator` (a second annotator relabeling for agreement) the rule-based hint is
-    not shown, each record carries the annotator's name and the seconds taken, and a skip
-    is written as a "skip" record, so resuming moves past it and agreement can count it.
-    Without `annotator`, a skip writes nothing (the job is offered again next session).
-    The session never shows an existing label or a model prediction.
+    A skip is written as a "skip" record (with the seconds taken), so the job is not
+    offered again and skip rates can be measured; its annotator is `annotator`, or
+    MAIN_ANNOTATOR in a normal session. With `annotator` (a second annotator relabeling
+    for agreement) the rule-based hint is not shown and labels also carry the annotator's
+    name and the seconds taken. The session never shows an existing label or a model
+    prediction.
     """
     result = SessionResult()
     for index, c in enumerate(picks, start=1):
@@ -435,20 +437,19 @@ def run_session(
         seconds = round(timer() - started, 1)
         if label is None:
             result.skipped += 1
-            if annotator is not None:
-                append_label(
-                    labels_path,
-                    skip_record(
-                        c.job_id,
-                        c.repo,
-                        c.run_id,
-                        c.log_path,
-                        clock().isoformat(),
-                        split,
-                        annotator,
-                        seconds,
-                    ),
-                )
+            append_label(
+                labels_path,
+                skip_record(
+                    c.job_id,
+                    c.repo,
+                    c.run_id,
+                    c.log_path,
+                    clock().isoformat(),
+                    split,
+                    annotator or MAIN_ANNOTATOR,
+                    seconds,
+                ),
+            )
             continue
         if annotator is not None:
             label = replace(label, annotator=annotator, seconds=seconds)

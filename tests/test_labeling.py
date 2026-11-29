@@ -21,7 +21,10 @@ from cidoc.labeling.labels import (
     CATEGORIES,
     CATEGORY_KEYS,
     Label,
+    LabelNotFoundError,
+    annotator_filename,
     append_label,
+    find_label,
     load_labels,
     newest_labels,
     parse_evidence,
@@ -281,7 +284,13 @@ def test_session_labels_skips_and_retries_invalid_input(tmp_path: Path) -> None:
     labels_path, labeled, skipped, quit_, out = session(tmp_path, picks, script)
 
     assert (labeled, skipped, quit_) == (2, 1, False)
-    labels = load_labels(labels_path)
+    records = load_labels(labels_path)
+    assert [(r.job_id, r.category) for r in records] == [
+        (1, "test_failure"),
+        (2, "skip"),
+        (3, "timeout_resource"),
+    ]
+    labels = [r for r in records if r.category != "skip"]
     assert labels[0] == Label(
         job_id=1,
         repo="o/a",
@@ -396,8 +405,8 @@ def test_label_command_resumes(
     assert len(lines) == 1
     assert json.loads(lines[0])["category"] == "dart_compile"
     assert second.exit_code == 0, second.output
-    assert "1 labeled so far; 1 unlabeled; picked 1." in second.output
-    assert "Stopped: 0 labeled, 0 skipped (1 total" in second.output
+    assert "1 labeled and 0 skipped so far; 1 unlabeled; picked 1." in second.output
+    assert "Stopped: 0 labeled, 0 skipped (1 labels total" in second.output
 
 
 def add_job_to_run(conn: sqlite3.Connection, data_dir: Path, job_id: int, run_id: int) -> None:
@@ -428,8 +437,8 @@ def add_job_to_run(conn: sqlite3.Connection, data_dir: Path, job_id: int, run_id
 @pytest.mark.parametrize(
     ("args", "expected"),
     [
-        ([], "0 labeled so far; 4 unlabeled (2 eligible at 1 per run); picked 2."),
-        (["--max-per-run", "0"], "0 labeled so far; 4 unlabeled; picked 4."),
+        ([], "0 labeled and 0 skipped so far; 4 unlabeled (2 eligible at 1 per run); picked 2."),
+        (["--max-per-run", "0"], "0 labeled and 0 skipped so far; 4 unlabeled; picked 4."),
     ],
 )
 def test_label_command_samples_one_job_per_run_by_default(
@@ -473,7 +482,7 @@ def test_load_candidates_skips_over_redacted_by_default(db: sqlite3.Connection) 
     ("args", "expected"),
     [
         ([], "Nothing left to label."),
-        (["--include-over-redacted"], "1 labeled so far; 1 unlabeled; picked 1."),
+        (["--include-over-redacted"], "1 labeled and 0 skipped so far; 1 unlabeled; picked 1."),
     ],
 )
 def test_label_command_skips_over_redacted(
@@ -573,18 +582,73 @@ class Ticks:
         return self.now
 
 
-def test_normal_session_skip_writes_nothing(tmp_path: Path) -> None:
+def test_normal_session_records_skips_as_main(tmp_path: Path) -> None:
     picks = [candidate(1, "o/a"), candidate(2, "o/a")]
+    for c in picks:
+        write_log(tmp_path, c)
+    labels_path = tmp_path / "labels.jsonl"
+    script = Script(keys="s" + "61", answers=["golden mismatch", "4"])
 
-    labels_path, labeled, skipped, _, _ = session(
-        tmp_path, picks, Script(keys="s" + "61", answers=["golden mismatch", "4"])
+    result = run_session(
+        Console(record=True, color_system=None),
+        picks,
+        tmp_path,
+        labels_path,
+        script.getch,
+        script.ask,
+        clock=lambda: NOW,
+        split="test2",
+        timer=Ticks(),
     )
 
-    assert (labeled, skipped) == (1, 1)
-    records = labels_path.read_text(encoding="utf-8").splitlines()
-    assert [json.loads(r)["job_id"] for r in records] == [2]
-    assert all(json.loads(r)["category"] != "skip" for r in records)
-    assert all(json.loads(r)["seconds"] is None for r in records)
+    assert (result.labeled, result.skipped) == (1, 1)
+    skip, label = load_labels(labels_path)
+    assert (skip.job_id, skip.category, skip.annotator, skip.split, skip.seconds) == (
+        1,
+        "skip",
+        "main",
+        "test2",
+        2.5,
+    )
+    assert (label.job_id, label.annotator, label.seconds) == (2, None, None)  # labels unchanged
+    assert list(newest_labels([skip, label])) == [2]
+
+
+def test_label_command_does_not_offer_skipped_jobs_again(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, db: sqlite3.Connection
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("GITHUB_TOKEN", "test-github-token-value")
+    monkeypatch.setenv("DATA_DIR", str(tmp_path / "data"))
+    get_settings.cache_clear()
+    keys = iter("s" + "q")
+    monkeypatch.setattr(typer, "getchar", lambda: next(keys))
+    runner = CliRunner()
+
+    first = runner.invoke(app, ["label", "--n", "5", "--seed", "1"])
+    monkeypatch.setattr(typer, "getchar", lambda: "q")
+    second = runner.invoke(app, ["label", "--n", "5"])
+    get_settings.cache_clear()
+
+    assert "Stopped: 0 labeled, 1 skipped" in first.output
+    records = load_labels(tmp_path / "data" / "labels.jsonl")
+    assert [(r.category, r.annotator) for r in records] == [("skip", "main")]
+    assert "0 labeled and 1 skipped so far; 1 unlabeled; picked 1." in second.output
+
+
+def test_find_label_never_returns_a_skip(tmp_path: Path) -> None:
+    path = tmp_path / "labels.jsonl"
+    append_label(path, make_label(1))
+    append_label(path, skip_record(2, "o/a", 1, "logs/2.log.gz", "2026-11-29", "dev", "main", 1.0))
+
+    assert find_label(path).label.job_id == 1  # --last ignores the newer skip
+    with pytest.raises(LabelNotFoundError):
+        find_label(path, 2)
+
+
+def test_annotator_name_main_is_reserved() -> None:
+    with pytest.raises(ValueError, match="reserved"):
+        annotator_filename("main")
 
 
 def test_annotator_session_records_skips_and_seconds(tmp_path: Path) -> None:

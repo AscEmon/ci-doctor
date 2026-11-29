@@ -32,7 +32,9 @@ truth (section 6).
 
 `data/` is never committed. Every record in an annotator file carries the `annotator`
 name; LLM records also carry `prompt_version`, `repeat`, `rule` and `model_family`; second
-human records carry `seconds` (time from showing the job to the answer).
+human records carry `seconds` (time from showing the job to the answer). `labels.jsonl`
+also holds the main labeler's skip records (annotator `main`, see section 7); the
+annotator name `main` is reserved.
 
 ## 3. Independence rule
 
@@ -98,8 +100,9 @@ Test splits are labeled and annotated once, with everything fixed in advance.
 - LLM annotators write only `labels_llm-*.jsonl`. Every write is checked first and is
   refused if the target is `labels.jsonl` by name, by resolved path, or by symlink or hard
   link to it.
-- Eval reads only `data/labels.jsonl`. LLM labels are never merged into it, never used to
-  fill gaps, and never used to decide a disputed human label.
+- Eval reads only the labels in `data/labels.jsonl` (skip records are not labels). LLM
+  labels are never merged into it, never used to fill gaps, and never used to decide a
+  disputed human label.
 - When a human label is re-checked (dev only, per the guideline), it is decided from the
   log and the guideline, not from any annotator's answer.
 
@@ -109,7 +112,7 @@ A skip means "the log does not show why the step failed". It is an answer, not a
 
 | Annotator | What a skip writes |
 |---|---|
-| Main human (`cidoc label`) | Nothing. The job is offered again in a later session. |
+| Main human (`cidoc label`) | A record with category `skip` and annotator `main` (job id, seconds, split; no cause, evidence or confidence). The job is not offered again. |
 | Second human (`--annotator`) | A record with category `skip` (job id, annotator, seconds, split; no cause, evidence or confidence). Resume moves past it. |
 | LLM annotator | A label with category `skip` (evidence may be empty). |
 
@@ -123,8 +126,10 @@ In the agreement report:
   is consistent.
 - **Eval:** `skip` is not a taxonomy category; eval never scores it.
 
-Because the main human's skips leave no record, the main file always shows zero skips;
-report that the main labeler's skips are not measured.
+Main labeler skips are recorded from the commit "feat(labels): record main labeler
+skips" on. Earlier skips were not recorded: those jobs have no record, were offered again
+in later sessions, and do not count in the main file's skip rate. Report the main
+labeler's skip rate as covering only jobs seen after that change.
 
 ## 8. Procedure
 
@@ -182,7 +187,7 @@ higher agreement.
 
 Also state: sample size and seed, split, guideline version, the annotator prompt version,
 providers and models, whether endpoints were local or hosted, and that the main
-labeler's skips are not recorded (section 7).
+labeler's skips are recorded only from the change described in section 7.
 
 ## 10. Data handling
 

@@ -20,6 +20,8 @@ ANNOTATOR_NAME = re.compile(r"[a-z0-9][a-z0-9_-]{0,31}")
 
 def annotator_filename(name: str) -> str:
     """labels_<name>.jsonl for a valid name; raises ValueError otherwise."""
+    if name == MAIN_ANNOTATOR:
+        raise ValueError(f"annotator name {name!r} is reserved for the main labeler")
     if not ANNOTATOR_NAME.fullmatch(name):
         raise ValueError(
             f"annotator name {name!r} must be 1-32 lowercase letters, digits, '_' or '-'"
@@ -63,9 +65,12 @@ CATEGORY_HINTS: dict[str, str] = {
 CONFIDENCE_LEVELS = (1, 2, 3)
 
 SKIP_CATEGORY = "skip"
-"""A recorded skip: the cause is not visible. Written by a second annotator (`cidoc label
---annotator`) and by the LLM annotator; never by a normal `cidoc label` session, whose
-skips leave no record. Not a taxonomy category, so eval and newest_labels ignore it."""
+"""A recorded skip: the cause is not visible. Written by `cidoc label` (main labeler,
+from the commit that added MAIN_ANNOTATOR on; earlier skips left no record), by a second
+annotator and by the LLM annotator. Not a taxonomy category, so eval and newest_labels
+ignore it."""
+MAIN_ANNOTATOR = "main"
+"""The annotator name on the main labeler's skip records; reserved for second annotators."""
 
 # Which evaluation set a label belongs to (see the guideline's "Splits and integrity").
 # - dev: tunes the prompt and guideline. Labels written before splits existed have no
@@ -237,7 +242,8 @@ class StoredLabel:
 def find_label(path: Path, job_id: int | None = None) -> StoredLabel:
     """The newest label for `job_id`, or the newest label overall when job_id is None.
 
-    Raises LabelNotFoundError if there is none.
+    Skip records are not labels and are never returned. Raises LabelNotFoundError if
+    there is none.
     """
     if not path.exists():
         raise LabelNotFoundError(f"no labels yet ({path} does not exist)")
@@ -249,6 +255,8 @@ def find_label(path: Path, job_id: int | None = None) -> StoredLabel:
             except json.JSONDecodeError:
                 continue
             if not isinstance(record, dict) or "job_id" not in record:
+                continue
+            if record.get("category") == SKIP_CATEGORY:
                 continue
             if job_id is None or record["job_id"] == job_id:
                 found = StoredLabel(index, record)
