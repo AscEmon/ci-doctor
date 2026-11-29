@@ -1,8 +1,14 @@
 """Build the configured provider. The only place that knows which providers exist."""
 
-from cidoc.config import Settings, require_gemini_key
+from typing import Literal
+
+from cidoc.config import Settings, require_gemini_key, require_oai_base_url
 from cidoc.llm.base import LLMProvider, ToolCallingProvider
 from cidoc.llm.gemini import GeminiProvider
+from cidoc.llm.openai_compat import OpenAICompatibleProvider
+
+ProviderName = Literal["gemini", "oai"]
+PROVIDERS: tuple[ProviderName, ...] = ("gemini", "oai")
 
 
 def _gemini(settings: Settings, model: str | None) -> GeminiProvider:
@@ -13,8 +19,26 @@ def _gemini(settings: Settings, model: str | None) -> GeminiProvider:
     )
 
 
-def create_provider(settings: Settings, model: str | None = None) -> LLMProvider:
-    """The provider for `model` (default CIDOC_MODEL). Fails clearly without an API key."""
+def _oai(settings: Settings, model: str | None) -> OpenAICompatibleProvider:
+    if not model:
+        raise ValueError("the oai provider needs an explicit model name (e.g. --model llama3.1)")
+    return OpenAICompatibleProvider(
+        model=model,
+        base_url=require_oai_base_url(settings),
+        rpm=settings.cidoc_oai_rpm,
+        api_key=settings.cidoc_oai_api_key,
+        structured=settings.cidoc_oai_structured,
+        timeout_s=settings.cidoc_oai_timeout_s,
+    )
+
+
+def create_provider(
+    settings: Settings, model: str | None = None, provider: ProviderName = "gemini"
+) -> LLMProvider:
+    """The provider for `model` (Gemini default: CIDOC_MODEL). Fails clearly when the
+    provider is not configured (no Gemini key, no CIDOC_OAI_BASE_URL)."""
+    if provider == "oai":
+        return _oai(settings, model)
     return _gemini(settings, model)
 
 

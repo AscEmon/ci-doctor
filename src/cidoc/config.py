@@ -6,8 +6,9 @@ Call .get_secret_value() only at the point of use (e.g. building an auth header)
 
 from functools import lru_cache
 from pathlib import Path
+from typing import Literal
 
-from pydantic import PositiveInt, SecretStr
+from pydantic import PositiveFloat, PositiveInt, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from cidoc.analyze.preprocess import DEFAULT_TOKEN_BUDGET
@@ -41,12 +42,26 @@ class Settings(BaseSettings):
     cidoc_prices: dict[str, Price] = {}
     """USD per million tokens by model, as JSON. Never hardcoded: prices change."""
 
+    # OpenAI-compatible endpoint (Ollama, vLLM, hosted), from CIDOC_OAI_* env vars.
+    cidoc_oai_base_url: str | None = None
+    """e.g. http://localhost:11434/v1 for a local Ollama server."""
+    cidoc_oai_api_key: SecretStr | None = None
+    """Optional: local servers usually need none. Never sent over plain http off-machine."""
+    cidoc_oai_rpm: PositiveInt = 60
+    cidoc_oai_structured: Literal["auto", "json_schema", "json_object"] = "auto"
+    """auto: json_schema, falling back to JSON mode if the endpoint rejects it."""
+    cidoc_oai_timeout_s: PositiveFloat = 300.0
+
     def price_for(self, model: str) -> Price | None:
         return self.cidoc_prices.get(model)
 
 
 class MissingGeminiKeyError(RuntimeError):
     """Raised when a command needs the Gemini API but no key is configured."""
+
+
+class MissingOAIBaseUrlError(RuntimeError):
+    """Raised when the OpenAI-compatible provider is used without CIDOC_OAI_BASE_URL."""
 
 
 @lru_cache(maxsize=1)
@@ -65,3 +80,13 @@ def require_gemini_key(settings: Settings | None = None) -> SecretStr:
     if key is None or not key.get_secret_value():
         raise MissingGeminiKeyError("GEMINI_API_KEY is not set; required for analyze/eval")
     return key
+
+
+def require_oai_base_url(settings: Settings | None = None) -> str:
+    """CIDOC_OAI_BASE_URL, or fail clearly if it is not configured."""
+    url = (settings or get_settings()).cidoc_oai_base_url
+    if not url:
+        raise MissingOAIBaseUrlError(
+            "CIDOC_OAI_BASE_URL is not set (e.g. http://localhost:11434/v1 for Ollama)"
+        )
+    return url
