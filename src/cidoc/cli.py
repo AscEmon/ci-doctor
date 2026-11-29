@@ -1545,6 +1545,15 @@ def multi_agreement(paths: list[Path], main_file: Path | None, max_rows: int | N
         report_sample_progress(path, set(annotator_file.primary), annotator_file.name)
 
 
+def context_length_hint(prompt_tokens: int) -> int:
+    """A context size for a prompt of ~`prompt_tokens`: 30% headroom for tokenizer
+    differences and the answer, rounded up to a power of two (as context sizes usually are)."""
+    size = 2048
+    while size < prompt_tokens * 1.3:
+        size *= 2
+    return size
+
+
 @app.command("annotate-llm")
 def annotate_llm(
     provider: Annotated[
@@ -1763,6 +1772,15 @@ def annotate_llm(
         f" {summary.already_done} already done, {invalid} invalid answers,"
         f" {api_errors} API errors{spent}."
     )
+    if summary.truncated:
+        context = context_length_hint(summary.truncated_max_expected)
+        console.print(
+            f"[yellow]{summary.truncated} answers were rejected: the server cut the prompt to"
+            f" fit its context window (largest prompt ~{summary.truncated_max_expected}"
+            " tokens). Start Ollama with OLLAMA_CONTEXT_LENGTH large enough (e.g."
+            f" OLLAMA_CONTEXT_LENGTH={context} ollama serve), or lower --token-budget"
+            f" (now {token_budget}). These answers were not cached; rerun to retry them.[/yellow]"
+        )
     console.print(f"Compare: cidoc agreement --b {out_path}")
     if summary.failures:
         raise typer.Exit(1)

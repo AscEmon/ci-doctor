@@ -30,6 +30,7 @@ from cidoc.db import DB_FILENAME, connect
 from cidoc.labeling.labels import Label, annotator_filename, load_labels, newest_labels
 from cidoc.labeling.session import Candidate
 from cidoc.llm.base import LLMError, StructuredResponse, Usage
+from cidoc.llm.openai_compat import PromptTruncatedError
 from cidoc.llm.pricing import Price
 from cidoc.miner.discover import RepoInfo, save_repo
 from cidoc.miner.runs import FailedJob, insert_failure
@@ -411,3 +412,28 @@ def test_retry_invalid_asks_again_only_for_invalid_cached_answers(data_dir: Path
     assert provider.calls == 3  # only job 1 asked again; job 2 already written
     assert (again.labeled, again.failures, again.already_done) == (1, [], 1)
     assert sorted(lbl.job_id for lbl in load_labels(ctx.out_path)) == [1, 2]
+
+
+def test_truncated_prompt_is_invalid_charged_and_not_cached(data_dir: Path) -> None:
+    truncated = PromptTruncatedError(40, 3000, Usage(40, 5, 0.1))
+    provider = FakeProvider([truncated, json.dumps(ANSWER)])
+    guard = CostGuard(max_cost=1.0, price=Price(input=1.0, output=1.0))
+    ctx = context(data_dir, provider, guard)
+
+    first = run_annotation(ctx, [task(1)], repeats=1)
+
+    assert (first.labeled, first.calls, first.truncated, first.truncated_max_expected) == (
+        0,
+        1,
+        1,
+        3000,
+    )
+    failure = first.failures[0]
+    assert failure.reason.startswith("prompt truncated by server context window")
+    assert failure.api_error is False
+    assert guard.spent == pytest.approx(45 / 1_000_000)  # the cut call was billed
+    assert not list(ctx.cache.directory.glob("*.json"))  # not cached
+
+    again = run_annotation(ctx, [task(1)], repeats=1)
+    assert provider.calls == 2  # asked again, not served from cache
+    assert (again.labeled, again.failures) == (1, [])

@@ -11,13 +11,15 @@ from typing import Any
 import pytest
 from typer.testing import CliRunner
 
-from cidoc.cli import app
+from cidoc.cli import app, context_length_hint
 from cidoc.config import Settings
 from cidoc.db import DB_FILENAME, connect
 from cidoc.labeling.labels import Label, load_labels
 from cidoc.llm.base import StructuredResponse, Usage
+from cidoc.llm.openai_compat import OpenAICompatibleProvider
 from cidoc.miner.discover import RepoInfo, save_repo
 from cidoc.miner.runs import FailedJob, insert_failure
+from tests.test_llm_oai import FakeServer, completion
 
 OPTIONS = (
     "--provider",
@@ -314,3 +316,37 @@ def test_retry_invalid_flag_reasks_invalid_answers(env: Path, fake: FakeProvider
     assert code == 0, out
     assert fake.calls == 3
     assert sorted(lbl.job_id for lbl in load_labels(env / OUT)) == [1, 2]
+
+
+def test_truncated_prompts_print_the_context_hint(
+    env: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    server = FakeServer()
+
+    def create(settings: Settings, model: str | None = None, provider: str = "gemini") -> Any:
+        return OpenAICompatibleProvider(model=model or "m", base_url=server.base_url, rpm=1000)
+
+    monkeypatch.setattr("cidoc.cli.create_provider", create)
+    try:
+        server.replies = [completion(json.dumps(ANSWER), prompt_tokens=30) for _ in range(2)]
+        code, out = invoke([*RUN, "--all"])
+
+        assert code == 1, out
+        assert "invalid: prompt truncated by server context window" in out
+        assert "2 answers were rejected: the server cut the prompt" in out
+        assert re.search(r"OLLAMA_CONTEXT_LENGTH=\d+ ollama serve", out)
+        assert "lower --token-budget (now 8000)" in out
+        assert not (env / OUT).exists()
+        assert not list((env / "cache" / "annotate").glob("*.json"))
+
+        server.replies = [completion(json.dumps(ANSWER), prompt_tokens=50_000) for _ in range(2)]
+        code, out = invoke([*RUN, "--all"])
+        assert code == 0, out
+        assert len(load_labels(env / OUT)) == 2
+    finally:
+        server.close()
+
+
+@pytest.mark.parametrize(("tokens", "size"), [(1000, 2048), (6000, 8192), (7000, 16384)])
+def test_context_length_hint(tokens: int, size: int) -> None:
+    assert context_length_hint(tokens) == size

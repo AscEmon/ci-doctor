@@ -22,6 +22,7 @@ from cidoc.annotator.schema import Annotation
 from cidoc.labeling.labels import LABELS_FILENAME, Label, load_labels
 from cidoc.labeling.session import Candidate
 from cidoc.llm.base import LLMError, LLMProvider
+from cidoc.llm.openai_compat import PromptTruncatedError
 
 LLM_PREFIX = "llm-"
 _UNSAFE = re.compile(r"[^a-z0-9_-]+")
@@ -142,6 +143,10 @@ class RunSummary:
     """Labels written from cached answers: no call."""
     already_done: int = 0
     calls: int = 0
+    truncated: int = 0
+    """Answers rejected because the server cut the prompt (counted in failures too)."""
+    truncated_max_expected: int = 0
+    """Largest estimated prompt (tokens) among the truncated ones, to size the context."""
     failures: list[ItemFailure] = field(default_factory=list)
 
 
@@ -283,6 +288,18 @@ def run_annotation(
                 continue
             try:
                 answer, cached = _ask(ctx, task, repeat)
+            except PromptTruncatedError as exc:
+                # An answer to a cut prompt: invalid, billed, and not cached (a bigger
+                # context window or a smaller --token-budget can fix it).
+                if ctx.guard is not None:
+                    ctx.guard.charge_usage(exc.usage)
+                summary.calls += 1
+                summary.truncated += 1
+                summary.truncated_max_expected = max(summary.truncated_max_expected, exc.expected)
+                summary.failures.append(ItemFailure(job_id, repeat, str(exc), api_error=False))
+                if on_item:
+                    on_item(task, repeat, f"invalid: {exc}")
+                continue
             except LLMError as exc:
                 summary.failures.append(ItemFailure(job_id, repeat, str(exc), api_error=True))
                 if on_item:

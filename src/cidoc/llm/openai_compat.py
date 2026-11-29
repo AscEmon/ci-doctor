@@ -12,6 +12,10 @@ schema where the endpoint supports it. An endpoint that rejects it gets JSON mod
 this provider's life. JSON mode only promises JSON, so the answer is validated (against
 `model_type` when given, else the schema's required keys) and asked for once more on
 failure.
+
+Truncation: after every call, the server's prompt_tokens is compared with our estimate
+of the prompt sent; far fewer means the server cut the prompt to fit its context window
+and answered anyway (PromptTruncatedError, which carries the call's usage).
 """
 
 import ipaddress
@@ -24,6 +28,7 @@ from urllib.parse import urlsplit
 import httpx
 from pydantic import BaseModel, SecretStr, ValidationError
 
+from cidoc.analyze.preprocess import estimate_tokens
 from cidoc.llm.base import (
     LLMError,
     RateLimitedError,
@@ -85,6 +90,26 @@ def _body_snippet(response: httpx.Response) -> str:
     return text[:ERROR_BODY_CHARS] + ("..." if len(text) > ERROR_BODY_CHARS else "")
 
 
+TRUNCATION_RATIO = 0.8
+"""A prompt counted at under this share of our estimate was cut by the server."""
+
+
+class PromptTruncatedError(LLMError):
+    """The server answered, but counted far fewer prompt tokens than were sent: it cut the
+    prompt to fit its context window. The answer was made without the full input."""
+
+    REASON = "prompt truncated by server context window"
+
+    def __init__(self, counted: int, expected: int, usage: Usage) -> None:
+        super().__init__(
+            f"{self.REASON}: the server counted {counted} prompt tokens, ~{expected} were sent"
+        )
+        self.counted = counted
+        self.expected = expected
+        self.usage = usage
+        """What the call cost: it was billed even though its answer is unusable."""
+
+
 class _UnsupportedFormatError(LLMError):
     """The endpoint rejected response_format json_schema."""
 
@@ -120,6 +145,7 @@ class OpenAICompatibleProvider:
         client: httpx.Client | None = None,
         clock: Callable[[], float] = time.monotonic,
         sleep: Callable[[float], None] = time.sleep,
+        truncation_ratio: float | None = TRUNCATION_RATIO,
     ) -> None:
         if not model:
             raise ValueError("an OpenAI-compatible provider needs a model name")
@@ -134,6 +160,7 @@ class OpenAICompatibleProvider:
         self._clock = clock
         self._sleep = sleep
         self._limiter = RateLimiter(rpm, clock=clock, sleep=sleep)
+        self._truncation_ratio = truncation_ratio
 
     @property
     def model(self) -> str:
@@ -255,7 +282,21 @@ class OpenAICompatibleProvider:
             raise LLMError(message)
 
         (data, latency), attempts = call_with_backoff(request, self._limiter, self._sleep)
-        return to_structured(data, latency, attempts)
+        response = to_structured(data, latency, attempts)
+        self._check_truncation(messages, response.usage)
+        return response
+
+    def _check_truncation(self, messages: list[Message], usage: Usage) -> None:
+        """PromptTruncatedError if the server counted far fewer prompt tokens than were sent.
+
+        Some servers (Ollama with a small context window) silently drop the start of a
+        long prompt and still answer. A server that reports no prompt tokens is not checked.
+        """
+        if self._truncation_ratio is None or usage.input_tokens <= 0:
+            return
+        expected = sum(estimate_tokens(m["content"]) for m in messages)
+        if usage.input_tokens < self._truncation_ratio * expected:
+            raise PromptTruncatedError(usage.input_tokens, expected, usage)
 
 
 def to_structured(data: dict[str, Any], latency_s: float, attempts: int) -> StructuredResponse:

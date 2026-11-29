@@ -14,7 +14,12 @@ from pydantic import BaseModel, SecretStr
 from cidoc.config import MissingOAIBaseUrlError, Settings
 from cidoc.llm.base import LLMError, RateLimitedError, ServerUnavailableError
 from cidoc.llm.factory import create_provider
-from cidoc.llm.openai_compat import OpenAICompatibleProvider, StructuredMode, check_base_url
+from cidoc.llm.openai_compat import (
+    OpenAICompatibleProvider,
+    PromptTruncatedError,
+    StructuredMode,
+    check_base_url,
+)
 from cidoc.llm.pricing import Price
 from cidoc.llm.ratelimit import MAX_ATTEMPTS
 
@@ -382,3 +387,61 @@ def test_local_model_price_can_be_zero() -> None:
 
     assert price is not None
     assert price.cost(1_000_000, 1_000_000) == 0
+
+
+# --- silently truncated prompts ------------------------------------------------------
+
+LONG_USER = "x" * 4000  # ~1000 tokens by our estimate (4 chars per token)
+
+
+def test_small_prompt_tokens_means_truncated(server: FakeServer) -> None:
+    server.replies = [completion(prompt_tokens=50, completion_tokens=7)]
+
+    with pytest.raises(PromptTruncatedError) as info:
+        provider(server).generate_structured("sys", LONG_USER, SCHEMA)
+
+    assert str(info.value).startswith("prompt truncated by server context window")
+    assert (info.value.counted, info.value.expected) == (50, 1001)
+    assert (info.value.usage.input_tokens, info.value.usage.output_tokens) == (50, 7)
+    assert len(server.received) == 1  # not retried: a retry would be cut the same way
+
+
+def test_prompt_tokens_near_the_estimate_is_fine(server: FakeServer) -> None:
+    server.replies = [completion(prompt_tokens=801), completion(prompt_tokens=1500)]
+    oai = provider(server)
+
+    oai.generate_structured("sys", LONG_USER, SCHEMA)  # just over 80%
+    oai.generate_structured("sys", LONG_USER, SCHEMA)  # real tokenizers often count more
+
+
+def test_no_reported_prompt_tokens_is_not_checked(server: FakeServer) -> None:
+    server.replies = [
+        Reply(body={"choices": [{"message": {"content": "{}"}, "finish_reason": "stop"}]})
+    ]
+
+    provider(server).generate_structured("sys", LONG_USER, SCHEMA)
+
+
+def test_truncation_check_can_be_turned_off(server: FakeServer) -> None:
+    server.replies = [completion(prompt_tokens=10)]
+    time = FakeTime()
+    oai = OpenAICompatibleProvider(
+        model="m",
+        base_url=server.base_url,
+        rpm=1000,
+        clock=time.clock,
+        sleep=time.sleep,
+        truncation_ratio=None,
+    )
+
+    oai.generate_structured("sys", LONG_USER, SCHEMA)
+
+
+def test_truncation_is_checked_on_the_json_mode_retry_too(server: FakeServer) -> None:
+    server.replies = [
+        completion("not json", prompt_tokens=2000),
+        completion(prompt_tokens=20),  # the retry was cut
+    ]
+
+    with pytest.raises(PromptTruncatedError):
+        provider(server, structured="json_object").generate_structured("s", LONG_USER, SCHEMA)
