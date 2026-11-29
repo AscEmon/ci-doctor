@@ -1,11 +1,13 @@
 """Inter-annotator agreement and the second-annotator labeling mode."""
 
 import gzip
+import hashlib
 import json
 from collections.abc import Iterator
 from dataclasses import asdict
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
 import pytest
 import typer
@@ -234,7 +236,7 @@ def run(
     pressed = iter(keys)
     monkeypatch.setattr(typer, "getchar", lambda: next(pressed))
     result = CliRunner().invoke(app, args, input=answers, terminal_width=200)
-    return result.exit_code, result.output
+    return result.exit_code, " ".join(result.output.split())  # rich wraps long paths
 
 
 def test_second_annotator_labels_blind_and_resumes(
@@ -246,7 +248,8 @@ def test_second_annotator_labels_blind_and_resumes(
     code, out = run(monkeypatch, ANNOTATE, "13" + "q", "pub version conflict\n9\n")
 
     assert code == 0, out
-    assert "sample of 3 of 4 test2 labels (seed 42); 0 done, 3 to go" in out
+    assert "Drew 3 of 4 test2 labels (seed 42)" in out
+    assert "3 sampled jobs; 0 done, 3 to go" in out
     assert "version solving failed" in out  # the log is shown
     assert "hint:" not in out
     assert FIRST_ROOT_CAUSE not in out
@@ -293,7 +296,7 @@ def test_agreement_command(env: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     assert "jobs in both" in out
     assert "50.0% (1/2)" in out
     assert "Cohen's kappa" in out
-    assert "1 disagreement\n" in out
+    assert "1 disagreement job" in out
     assert "B: dependency_resolution (confidence 2)" in out
 
 
@@ -302,3 +305,87 @@ def test_agreement_command_missing_file(env: Path, monkeypatch: pytest.MonkeyPat
 
     assert code == 2
     assert "does not exist" in out
+
+
+# --- frozen sample manifest ----------------------------------------------------------
+
+
+def manifest(env: Path) -> dict[str, Any]:
+    saved: dict[str, Any] = json.loads((env / "sample_bob.json").read_text(encoding="utf-8"))
+    return saved
+
+
+def add_test2_labels(env: Path, job_ids: range) -> None:
+    with (env / "labels.jsonl").open("a", encoding="utf-8") as fh:
+        for job_id in job_ids:
+            fh.write(json.dumps(asdict(label(job_id, "other"))) + "\n")
+
+
+def test_first_run_writes_manifest(env: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    labels_hash = hashlib.sha256((env / "labels.jsonl").read_bytes()).hexdigest()
+
+    code, out = run(monkeypatch, ANNOTATE)
+
+    assert code == 0, out
+    saved = manifest(env)
+    assert {k: saved[k] for k in ("annotator", "split", "sample", "seed", "labels_sha256")} == {
+        "annotator": "bob",
+        "split": "test2",
+        "sample": 3,
+        "seed": 42,
+        "labels_sha256": labels_hash,
+    }
+    expected = agreement_sample(newest_labels(load_labels(env / "labels.jsonl")), "test2", 3, 42)
+    assert saved["job_ids"] == [lbl.job_id for lbl in expected]
+
+
+def test_adding_labels_after_first_run_does_not_change_the_sample(
+    env: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run(monkeypatch, ANNOTATE)
+    frozen = manifest(env)
+
+    add_test2_labels(env, range(100, 140))
+    grown = newest_labels(load_labels(env / "labels.jsonl"))
+    redrawn = [lbl.job_id for lbl in agreement_sample(grown, "test2", 3, 42)]
+    assert redrawn != frozen["job_ids"]  # a fresh draw would pick other jobs
+
+    code, out = run(monkeypatch, ANNOTATE)
+
+    assert code == 0, out
+    assert manifest(env) == frozen  # file left as written
+    assert "labels.jsonl changed since the sample was drawn" in out
+    assert "3 sampled jobs; 0 done, 3 to go" in out
+    assert "job " + str(frozen["job_ids"][0]) in out  # the session offers a frozen job
+
+
+def test_resume_with_other_arguments_stops(env: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    run(monkeypatch, ANNOTATE)
+    other = [*ANNOTATE[:4], "4", *ANNOTATE[5:8], "7"]
+
+    code, out = run(monkeypatch, other)
+
+    assert code == 2
+    assert "--sample 4 (manifest: 3)" in out
+    assert "--seed 7 (manifest: 42)" in out
+    assert "--split" not in out.split("different arguments")[1].split(".")[0]
+    assert not (env / "labels_bob.jsonl").exists()
+
+
+def test_invalid_manifest_stops(env: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    (env / "sample_bob.json").write_text("{not json", encoding="utf-8")
+
+    code, out = run(monkeypatch, ANNOTATE)
+
+    assert code == 2
+    assert "not a valid sample manifest" in out
+
+
+def test_agreement_reports_sample_progress(env: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    run(monkeypatch, ANNOTATE, "13" + "q", "pub version conflict\n9\n")
+
+    code, out = run(monkeypatch, ["agreement", "--b", str(env / "labels_bob.jsonl")])
+
+    assert code == 0, out
+    assert "Sample progress: 1 of 3 jobs" in out
+    assert "2 to go" in out

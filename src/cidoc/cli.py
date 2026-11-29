@@ -75,6 +75,16 @@ from cidoc.labeling.labels import (
     newest_labels,
     replace_label_line,
 )
+from cidoc.labeling.manifest import (
+    ManifestError,
+    SampleManifest,
+    check_matches,
+    file_sha256,
+    load_manifest,
+    manifest_filename,
+    manifest_for_labels,
+    write_manifest,
+)
 from cidoc.labeling.session import (
     QuitRequestedError,
     ViewToggle,
@@ -1115,13 +1125,13 @@ def label(
 def label_second_annotator(name: str | None, n: int | None, split: str, seed: int | None) -> None:
     """Relabel a fixed random sample of `split` labels into labels_<name>.jsonl, blind.
 
-    The sample depends only on labels.jsonl, the split and the seed, so a rerun with the
-    same arguments resumes it: jobs this annotator already labeled are not shown again.
+    The first run draws the sample and freezes it in sample_<name>.json; later runs use
+    exactly those jobs, even if labels were added since, and skip the ones already done.
     """
     if name is None or n is None or seed is None:
         console.print(
             "[red]Second-annotator mode needs --annotator, --sample and --seed"
-            " (the seed keeps the sample the same when you resume).[/red]"
+            " (they are recorded with the sample and checked when you resume).[/red]"
         )
         raise typer.Exit(2)
     try:
@@ -1130,17 +1140,53 @@ def label_second_annotator(name: str | None, n: int | None, split: str, seed: in
         console.print(f"[red]{exc}[/red]")
         raise typer.Exit(2) from None
     data_dir = get_settings().data_dir
-    primary = newest_labels(load_labels(data_dir / LABELS_FILENAME))
-    picked = agreement_sample(primary, split, n, seed)
-    if not picked:
-        console.print(f"No {split} labels to sample from.")
-        return
+    labels_path = data_dir / LABELS_FILENAME
+    primary = newest_labels(load_labels(labels_path))
+    manifest_path = data_dir / manifest_filename(name)
+    if manifest_path.exists():
+        try:
+            manifest = load_manifest(manifest_path)
+            check_matches(manifest, manifest_path, split, n, seed)
+        except ManifestError as exc:
+            console.print(f"[red]{exc}[/red]")
+            raise typer.Exit(2) from None
+        if manifest.labels_sha256 != file_sha256(labels_path):
+            console.print(
+                f"[dim]{LABELS_FILENAME} changed since the sample was drawn;"
+                f" using the saved sample in {manifest_path}.[/dim]"
+            )
+    else:
+        drawn = agreement_sample(primary, split, n, seed)
+        if not drawn:
+            console.print(f"No {split} labels to sample from.")
+            return
+        manifest = SampleManifest(
+            annotator=name,
+            split=split,
+            sample=n,
+            seed=seed,
+            job_ids=[lbl.job_id for lbl in drawn],
+            labels_sha256=file_sha256(labels_path),
+            created_at=datetime.now(UTC).isoformat(),
+        )
+        write_manifest(manifest_path, manifest)
+        pool = sum(lbl.split == split for lbl in primary.values())
+        console.print(
+            f"Drew {len(drawn)} of {pool} {split} labels (seed {seed}); saved to {manifest_path}."
+        )
+
+    missing = [j for j in manifest.job_ids if j not in primary]
+    if missing:
+        console.print(
+            f"[yellow]{len(missing)} sampled jobs no longer have a label in {labels_path}"
+            f" and are skipped: {', '.join(map(str, missing))}[/yellow]"
+        )
     out_path = data_dir / filename
     done = set(newest_labels(load_labels(out_path)))
+    picked = [primary[j] for j in manifest.job_ids if j in primary]
     remaining = [lbl for lbl in picked if lbl.job_id not in done]
-    pool = sum(lbl.split == split for lbl in primary.values())
     console.print(
-        f"Annotator {name}: sample of {len(picked)} of {pool} {split} labels (seed {seed});"
+        f"Annotator {name}: {len(manifest.job_ids)} sampled jobs;"
         f" {len(picked) - len(remaining)} done, {len(remaining)} to go. Saving to {out_path}."
     )
     if not remaining:
@@ -1327,5 +1373,21 @@ def agreement(
         if not path.exists():
             console.print(f"[red]{path} does not exist.[/red]")
             raise typer.Exit(2)
-    result = compute_agreement(newest_labels(load_labels(a)), newest_labels(load_labels(b)))
+    b_labels = newest_labels(load_labels(b))
+    result = compute_agreement(newest_labels(load_labels(a)), b_labels)
     render_agreement(console, result, str(a), str(b), max_rows or None)
+    manifest_path = manifest_for_labels(b)
+    if manifest_path is not None and manifest_path.exists():
+        try:
+            manifest = load_manifest(manifest_path)
+        except ManifestError as exc:
+            console.print(f"[yellow]{exc}[/yellow]")
+            return
+        finished = sum(j in b_labels for j in manifest.job_ids)
+        total = len(manifest.job_ids)
+        line = f"Sample progress: {finished} of {total} jobs in {manifest_path} labeled by B"
+        if finished < total:
+            line += (
+                f" ({total - finished} to go: rerun cidoc label --annotator {manifest.annotator})"
+            )
+        console.print(line + ".")
