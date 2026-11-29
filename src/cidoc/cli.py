@@ -58,6 +58,8 @@ from cidoc.eval.runner import (
     run_eval,
 )
 from cidoc.github_client import GitHubClient
+from cidoc.labeling.agreement import compute_agreement
+from cidoc.labeling.display import render_agreement
 from cidoc.labeling.labels import (
     CATEGORIES,
     DEV_SPLIT,
@@ -66,19 +68,20 @@ from cidoc.labeling.labels import (
     TEST2_SPLIT,
     LabelNotFoundError,
     StoredLabel,
+    agreement_sample,
+    annotator_filename,
     find_label,
     load_labels,
     newest_labels,
     replace_label_line,
 )
 from cidoc.labeling.session import (
-    Candidate,
     QuitRequestedError,
     ViewToggle,
+    candidate_for_label,
     cap_per_run,
     count_unlabeled_over_redacted,
     edit_one,
-    load_candidate,
     load_candidates,
     pick_stratified,
     render_header,
@@ -1030,8 +1033,22 @@ def label(
     ] = False,
     split: Annotated[
         str,
-        typer.Option(help="Split recorded on this session's new labels: dev, test1 or test2."),
+        typer.Option(
+            help="Split recorded on this session's new labels: dev, test1 or test2."
+            " With --annotator: the split the sample is drawn from."
+        ),
     ] = TEST2_SPLIT,
+    annotator: Annotated[
+        str | None,
+        typer.Option(
+            help="Second-annotator mode: relabel a fixed sample of already-labeled jobs blind"
+            " (no first label, hint or prediction); saved to labels_<name>.jsonl."
+        ),
+    ] = None,
+    sample: Annotated[
+        int | None,
+        typer.Option(min=1, help="With --annotator: how many labeled jobs to sample."),
+    ] = None,
 ) -> None:
     """Label unlabeled failures by hand; answers are appended to labels.jsonl."""
     if ctx.invoked_subcommand is not None:
@@ -1039,6 +1056,9 @@ def label(
     if split not in SPLITS:
         console.print(f"[red]--split must be one of {', '.join(SPLITS)}.[/red]")
         raise typer.Exit(2)
+    if annotator is not None or sample is not None:
+        label_second_annotator(annotator, sample, split, seed)
+        return
     data_dir = get_settings().data_dir
     labels_path = data_dir / LABELS_FILENAME
 
@@ -1092,6 +1112,67 @@ def label(
     )
 
 
+def label_second_annotator(name: str | None, n: int | None, split: str, seed: int | None) -> None:
+    """Relabel a fixed random sample of `split` labels into labels_<name>.jsonl, blind.
+
+    The sample depends only on labels.jsonl, the split and the seed, so a rerun with the
+    same arguments resumes it: jobs this annotator already labeled are not shown again.
+    """
+    if name is None or n is None or seed is None:
+        console.print(
+            "[red]Second-annotator mode needs --annotator, --sample and --seed"
+            " (the seed keeps the sample the same when you resume).[/red]"
+        )
+        raise typer.Exit(2)
+    try:
+        filename = annotator_filename(name)
+    except ValueError as exc:
+        console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(2) from None
+    data_dir = get_settings().data_dir
+    primary = newest_labels(load_labels(data_dir / LABELS_FILENAME))
+    picked = agreement_sample(primary, split, n, seed)
+    if not picked:
+        console.print(f"No {split} labels to sample from.")
+        return
+    out_path = data_dir / filename
+    done = set(newest_labels(load_labels(out_path)))
+    remaining = [lbl for lbl in picked if lbl.job_id not in done]
+    pool = sum(lbl.split == split for lbl in primary.values())
+    console.print(
+        f"Annotator {name}: sample of {len(picked)} of {pool} {split} labels (seed {seed});"
+        f" {len(picked) - len(remaining)} done, {len(remaining)} to go. Saving to {out_path}."
+    )
+    if not remaining:
+        console.print(f"Sample complete. Compare with: cidoc agreement --b {out_path}")
+        return
+    console.print(
+        "[dim]Label from the log and the guideline only: the first label, the hint and"
+        " model predictions are not shown.[/dim]"
+    )
+    conn = open_db()
+    try:
+        picks = [candidate_for_label(conn, lbl) for lbl in remaining]
+    finally:
+        conn.close()
+    result = run_session(
+        console,
+        picks,
+        data_dir,
+        out_path,
+        getch=typer.getchar,
+        ask=console.input,
+        clock=lambda: datetime.now(UTC),
+        split=split,
+        annotator=name,
+    )
+    status = "Stopped" if result.quit else "Done"
+    console.print(
+        f"{status}: {result.labeled} labeled, {result.skipped} skipped."
+        " Run the same command again to resume."
+    )
+
+
 @label_app.command("edit")
 def label_edit(
     job_id: Annotated[int | None, typer.Argument(help="Job id of the label to edit.")] = None,
@@ -1137,22 +1218,9 @@ def edit_stored_label(
         return "missing_log"
     conn = open_db()
     try:
-        candidate = load_candidate(conn, current.job_id)
+        candidate = candidate_for_label(conn, current)  # built from the label if pruned
     finally:
         conn.close()
-    if candidate is None:  # pruned from the DB; the label and log still exist
-        candidate = Candidate(
-            job_id=current.job_id,
-            repo=current.repo,
-            run_id=current.run_id,
-            workflow_name="?",
-            workflow_path="?",
-            event="?",
-            head_branch=None,
-            failed_steps=[],
-            runner_os=None,
-            log_path=current.log_path,
-        )
 
     text = read_log(log_file)
     full = build_view(text)
@@ -1236,3 +1304,28 @@ def label_review(
         f"Reviewed: {counts['saved']} changed, {counts['unchanged']} kept,"
         f" {counts['missing_log']} skipped (log missing)."
     )
+
+
+@app.command("agreement")
+def agreement(
+    a: Annotated[
+        Path | None,
+        typer.Option("--a", help="First annotator's labels (default: <data_dir>/labels.jsonl)."),
+    ] = None,
+    b: Annotated[
+        Path | None,
+        typer.Option("--b", help="Second annotator's labels, e.g. labels_<name>.jsonl."),
+    ] = None,
+    max_rows: Annotated[int, typer.Option(min=0, help="Max disagreements to list (0 = all).")] = 0,
+) -> None:
+    """Inter-annotator agreement: Cohen's kappa, raw and per-category agreement, confusions."""
+    if b is None:
+        console.print("[red]Give --b, the second annotator's labels file.[/red]")
+        raise typer.Exit(2)
+    a = a if a is not None else get_settings().data_dir / LABELS_FILENAME
+    for path in (a, b):
+        if not path.exists():
+            console.print(f"[red]{path} does not exist.[/red]")
+            raise typer.Exit(2)
+    result = compute_agreement(newest_labels(load_labels(a)), newest_labels(load_labels(b)))
+    render_agreement(console, result, str(a), str(b), max_rows or None)

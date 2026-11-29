@@ -6,12 +6,27 @@ leaving every other line untouched.
 
 import json
 import os
+import random
+import re
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, fields
 from pathlib import Path
 from typing import Any
 
 LABELS_FILENAME = "labels.jsonl"
+ANNOTATOR_NAME = re.compile(r"[a-z0-9][a-z0-9_-]{0,31}")
+"""A second annotator's name: it becomes part of a file name (labels_<name>.jsonl)."""
+
+
+def annotator_filename(name: str) -> str:
+    """labels_<name>.jsonl for a valid name; raises ValueError otherwise."""
+    if not ANNOTATOR_NAME.fullmatch(name):
+        raise ValueError(
+            f"annotator name {name!r} must be 1-32 lowercase letters, digits, '_' or '-'"
+            " and start with a letter or digit"
+        )
+    return f"labels_{name}.jsonl"
+
 
 # Single keypress -> category. Order follows the taxonomy in the project spec.
 CATEGORY_KEYS: dict[str, str] = {
@@ -87,6 +102,8 @@ class Label:
     """When the label was last changed with `cidoc label edit`; None if never."""
     split: str = DEV_SPLIT
     """Evaluation set (one of SPLITS); missing is read as "dev", legacy "test" as "test1"."""
+    annotator: str | None = None
+    """Who labeled it when not the primary labeler (a second annotator); None otherwise."""
 
 
 def label_from_record(record: dict[str, Any]) -> Label:
@@ -129,6 +146,20 @@ def newest_labels(labels: list[Label]) -> dict[int, Label]:
             newest.pop(label.job_id, None)  # keep file order of the newest
             newest[label.job_id] = label
     return newest
+
+
+def agreement_sample(labels: dict[int, Label], split: str, n: int, seed: int | None) -> list[Label]:
+    """A fixed random sample of up to n labels in `split`, for a second annotator.
+
+    Drawn from the labels sorted by job id, so the same labels file and seed always give
+    the same sample, whatever order the file is in. Returned in job id order.
+    """
+    pool = sorted(
+        (lbl for lbl in labels.values() if lbl.split == split), key=lambda lbl: lbl.job_id
+    )
+    rng = random.Random(seed)  # noqa: S311 - sampling only, not security
+    picked = rng.sample(pool, min(n, len(pool)))
+    return sorted(picked, key=lambda lbl: lbl.job_id)
 
 
 def append_label(path: Path, label: Label) -> None:

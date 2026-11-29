@@ -5,7 +5,7 @@ import random
 import sqlite3
 from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
 
@@ -85,6 +85,25 @@ def load_candidate(conn: sqlite3.Connection, job_id: int) -> Candidate | None:
         (job_id,),
     ).fetchone()
     return _candidate(row) if row else None
+
+
+def candidate_for_label(conn: sqlite3.Connection, label: Label) -> Candidate:
+    """The job's Candidate from the DB, or one built from the label if it was pruned."""
+    found = load_candidate(conn, label.job_id)
+    if found is not None:
+        return found
+    return Candidate(
+        job_id=label.job_id,
+        repo=label.repo,
+        run_id=label.run_id,
+        workflow_name="?",
+        workflow_path="?",
+        event="?",
+        head_branch=None,
+        failed_steps=[],
+        runner_os=None,
+        log_path=label.log_path,
+    )
 
 
 def load_candidates(
@@ -372,7 +391,14 @@ def run_session(
     ask: Ask,
     clock: Callable[[], datetime],
     split: str = TEST2_SPLIT,
+    annotator: str | None = None,
 ) -> SessionResult:
+    """Label each pick in turn, appending to `labels_path`.
+
+    With `annotator` (a second annotator relabeling for agreement) the rule-based hint is
+    not shown and each label records the annotator's name. Nothing else differs: the
+    session never shows an existing label or a model prediction.
+    """
     result = SessionResult()
     for index, c in enumerate(picks, start=1):
         log_file = data_dir / c.log_path
@@ -384,7 +410,7 @@ def run_session(
         view = build_view(text)
         focus = build_focus_view(text, c.failed_steps)
         views = ViewToggle(console, view, focus)
-        hint = hint_for_log(text, focus)
+        hint = None if annotator is not None else hint_for_log(text, focus)
         render_header(console, c, index, len(picks))
         views.render()
         try:
@@ -395,6 +421,8 @@ def run_session(
         if label is None:
             result.skipped += 1
             continue
+        if annotator is not None:
+            label = replace(label, annotator=annotator)
         append_label(labels_path, label)
         result.labeled += 1
     return result
