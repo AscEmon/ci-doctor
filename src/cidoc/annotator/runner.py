@@ -14,9 +14,9 @@ from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from pathlib import Path
 
-from cidoc.analyze.costguard import CostGuard, estimate_call
+from cidoc.analyze.costguard import CallEstimate, CostGuard, estimate_call
 from cidoc.annotator.cache import AnnotationCache, CachedAnswer, annotation_key, input_hash
-from cidoc.annotator.prompt import AnnotatorPrompt, FixSummary
+from cidoc.annotator.prompt import AnnotatorInput, AnnotatorPrompt, FixSummary
 from cidoc.annotator.request import InvalidAnnotationError, parse_annotation, request_annotation
 from cidoc.annotator.schema import Annotation
 from cidoc.labeling.labels import LABELS_FILENAME, Label, load_labels
@@ -133,16 +133,54 @@ class RunContext:
     refresh: bool = False
 
 
+def _item_key(
+    prompt: AnnotatorPrompt, task: AnnotationTask, model: str, repeat: int
+) -> tuple[AnnotatorInput, str]:
+    item = prompt.build(task.candidate, task.log_text, task.fix)
+    key = annotation_key(
+        prompt.version, task.candidate.job_id, model, repeat, input_hash(item.user)
+    )
+    return item, key
+
+
+@dataclass(frozen=True)
+class AnnotationPlan:
+    calls: list[CallEstimate]
+    """One per (job, repeat) that would call the model."""
+    cached: int
+    already_done: int
+
+
+def plan_annotation(
+    prompt: AnnotatorPrompt,
+    cache: AnnotationCache,
+    model: str,
+    out_path: Path,
+    data_dir: Path,
+    tasks: Iterable[AnnotationTask],
+    repeats: int,
+) -> AnnotationPlan:
+    """What run_annotation would do, without calling the model (for --dry-run)."""
+    guard_output_path(out_path, data_dir)
+    done = done_entries(out_path, prompt.version)
+    calls: list[CallEstimate] = []
+    cached = already = 0
+    for task in tasks:
+        for repeat in range(repeats):
+            if (task.candidate.job_id, repeat) in done:
+                already += 1
+                continue
+            item, key = _item_key(prompt, task, model, repeat)
+            if cache.get(key) is not None:
+                cached += 1
+            else:
+                calls.append(estimate_call(prompt.system, item.user))
+    return AnnotationPlan(calls, cached, already)
+
+
 def _ask(ctx: RunContext, task: AnnotationTask, repeat: int) -> tuple[CachedAnswer, bool]:
     """(answer, from_cache). Raises LLMError (not cached) or BudgetExceededError."""
-    item = ctx.prompt.build(task.candidate, task.log_text, task.fix)
-    key = annotation_key(
-        ctx.prompt.version,
-        task.candidate.job_id,
-        ctx.provider.model,
-        repeat,
-        input_hash(item.user),
-    )
+    item, key = _item_key(ctx.prompt, task, ctx.provider.model, repeat)
     if not ctx.refresh:
         hit = ctx.cache.get(key)
         if hit is not None:

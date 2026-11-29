@@ -34,7 +34,21 @@ from cidoc.analyze.display import render_input, render_outputs, render_result, r
 from cidoc.analyze.inputs import AnalysisInput, InputError, resolve_input
 from cidoc.analyze.preprocess import preprocess
 from cidoc.analyze.prompt import GuidelineError, Prompt, load_prompt
-from cidoc.config import MissingGeminiKeyError, get_settings
+from cidoc.annotator.cache import AnnotationCache
+from cidoc.annotator.fix import fetch_fix_summary, load_fix_shas
+from cidoc.annotator.prompt import DEFAULT_TOKEN_BUDGET as ANNOTATOR_TOKEN_BUDGET
+from cidoc.annotator.prompt import FixSummary, load_annotator_prompt
+from cidoc.annotator.runner import (
+    AnnotationTask,
+    MixedPromptVersionError,
+    ProtectedPathError,
+    RunContext,
+    guard_output_path,
+    llm_annotator_name,
+    plan_annotation,
+    run_annotation,
+)
+from cidoc.config import MissingGeminiKeyError, MissingOAIBaseUrlError, get_settings
 from cidoc.db import DB_FILENAME, connect
 from cidoc.eval.baseline import REGEX_BASELINE, Predictor, RegexBaseline
 from cidoc.eval.compare import compare_runs
@@ -98,7 +112,7 @@ from cidoc.labeling.session import (
     run_session,
 )
 from cidoc.llm.base import LLMError
-from cidoc.llm.factory import create_provider, create_tool_provider
+from cidoc.llm.factory import PROVIDERS, create_provider, create_tool_provider
 from cidoc.logview import build_focus_view, build_view, clean_log, read_log
 from cidoc.miner.discover import RepoInfo, discover
 from cidoc.miner.prune import apply_prune, plan_prune
@@ -1391,3 +1405,209 @@ def agreement(
                 f" ({total - finished} to go: rerun cidoc label --annotator {manifest.annotator})"
             )
         console.print(line + ".")
+
+
+@app.command("annotate-llm")
+def annotate_llm(
+    provider: Annotated[
+        str, typer.Option(help=f"LLM provider: {' or '.join(PROVIDERS)} (OpenAI-compatible).")
+    ],
+    model: Annotated[
+        str | None,
+        typer.Option(help="Model name (required for oai; gemini default: CIDOC_MODEL)."),
+    ] = None,
+    split: Annotated[
+        str, typer.Option(help="Split of the human-labeled jobs to annotate: dev, test1, test2.")
+    ] = TEST2_SPLIT,
+    manifest: Annotated[
+        Path | None,
+        typer.Option(help="A human annotator's sample_<name>.json: label exactly those jobs."),
+    ] = None,
+    all_jobs: Annotated[
+        bool, typer.Option("--all", help="Label every human-labeled job in --split.")
+    ] = False,
+    repeats: Annotated[
+        int, typer.Option(min=1, help="Runs per job for self-consistency; repeat 0 is primary.")
+    ] = 1,
+    max_cost: Annotated[
+        float | None,
+        typer.Option(min=0, help="Stop before spending more than this many USD."),
+    ] = None,
+    dry_run: Annotated[
+        bool, typer.Option("--dry-run", help="Estimate calls, tokens and cost; call no model.")
+    ] = False,
+    allow_same_model: Annotated[
+        bool,
+        typer.Option(
+            "--allow-same-model",
+            help="Allow gemini with the analyzer's default model (weakens independence).",
+        ),
+    ] = False,
+    with_fix: Annotated[
+        bool,
+        typer.Option(
+            "--with-fix", help="Ablation only: add the fix commit's changed files to the prompt."
+        ),
+    ] = False,
+    token_budget: Annotated[
+        int, typer.Option(min=500, help="Estimated tokens of log excerpt per job.")
+    ] = ANNOTATOR_TOKEN_BUDGET,
+) -> None:
+    """LLM annotator experiment: label human-labeled jobs blind, for agreement only.
+
+    Writes data/labels_llm-<provider>-<model>.jsonl, never data/labels.jsonl; its labels
+    are never ground truth. Resumable: written (job, repeat) pairs are skipped and cached
+    answers cost nothing. Exit code 1 if anything was not labeled.
+    """
+    settings = get_settings()
+    data_dir = settings.data_dir
+    if provider not in PROVIDERS:
+        console.print(f"[red]--provider must be one of {', '.join(PROVIDERS)}.[/red]")
+        raise typer.Exit(2)
+    if split not in SPLITS:
+        console.print(f"[red]--split must be one of {', '.join(SPLITS)}.[/red]")
+        raise typer.Exit(2)
+    if (manifest is None) == (not all_jobs):
+        console.print("[red]Give --manifest <file> or --all (not both).[/red]")
+        raise typer.Exit(2)
+    if provider == "oai" and not model:
+        console.print("[red]--provider oai needs --model.[/red]")
+        raise typer.Exit(2)
+    name = model or settings.cidoc_model
+    if provider == "gemini" and name == settings.cidoc_model:
+        warning = (
+            f"{name} is also the analyzer's default model (CIDOC_MODEL): the same model"
+            " labeling and being scored weakens the independence of the annotation."
+        )
+        if not allow_same_model:
+            console.print(f"[red]Refusing: {warning} Use another model, or --allow-same-model.")
+            raise typer.Exit(2)
+        console.print(f"[yellow]Warning: {warning}[/yellow]")
+
+    annotator = llm_annotator_name(provider, name)
+    out_path = data_dir / annotator_filename(annotator)
+    try:
+        guard_output_path(out_path, data_dir)
+        prompt = load_annotator_prompt(token_budget, with_fix)
+    except (ProtectedPathError, GuidelineError) as exc:
+        console.print(Text(str(exc), style="red"))
+        raise typer.Exit(2) from None
+
+    primary = newest_labels(load_labels(data_dir / LABELS_FILENAME))  # read only: job ids
+    if manifest is not None:
+        try:
+            saved = load_manifest(manifest)
+        except (OSError, ManifestError) as exc:
+            console.print(Text(f"cannot read manifest: {exc}", style="red"))
+            raise typer.Exit(2) from None
+        if saved.split != split:
+            console.print(
+                f"[red]{manifest} samples the {saved.split} split, not --split {split}.[/red]"
+            )
+            raise typer.Exit(2)
+        job_ids = saved.job_ids
+    else:
+        job_ids = [j for j, lbl in sorted(primary.items()) if lbl.split == split]
+    unlabeled = [j for j in job_ids if j not in primary]
+    if unlabeled:
+        console.print(
+            f"[yellow]{len(unlabeled)} jobs have no human label and are skipped:[/yellow]"
+            f" {', '.join(map(str, unlabeled))}"
+        )
+
+    tasks: list[AnnotationTask] = []
+    missing_logs: list[int] = []
+    github = open_github() if with_fix and not dry_run else None
+    conn = open_db()
+    try:
+        for job_id in (j for j in job_ids if j in primary):
+            label = primary[job_id]
+            log_file = data_dir / label.log_path
+            if not log_file.exists():
+                missing_logs.append(job_id)
+                continue
+            fix: FixSummary | None = None
+            if github is not None:
+                fix = fetch_fix_summary(github, label.repo, *load_fix_shas(conn, job_id))
+            tasks.append(
+                AnnotationTask(
+                    candidate_for_label(conn, label), label.split, read_log(log_file), fix
+                )
+            )
+    finally:
+        conn.close()
+    if missing_logs:
+        console.print(
+            f"[yellow]{len(missing_logs)} jobs have no stored log and are skipped:[/yellow]"
+            f" {', '.join(map(str, missing_logs))}"
+        )
+    if not tasks:
+        console.print(f"[red]No jobs to annotate in the {split} split.[/red]")
+        raise typer.Exit(1)
+
+    cache = AnnotationCache.in_data_dir(data_dir)
+    price = settings.price_for(name)
+    rpm = settings.cidoc_oai_rpm if provider == "oai" else settings.cidoc_rpm
+    console.print(
+        f"Annotator {annotator}: {len(tasks)} jobs x {repeats} repeats, prompt"
+        f" {prompt.version}{' (with fix summary)' if with_fix else ''}. Output: {out_path}"
+    )
+    try:
+        if dry_run:
+            plan = plan_annotation(prompt, cache, name, out_path, data_dir, tasks, repeats)
+            estimate = estimate_run(plan.calls, plan.cached, price, rpm)
+            render_estimate(console, name, estimate, rpm, plan.calls, price, max_cost)
+            notes = [f"Already in {out_path.name}: {plan.already_done} (job, repeat) pairs."]
+            if with_fix:
+                notes.append("The dry run does not fetch fix summaries; they add a few tokens.")
+            for note in notes:
+                console.print(Text(note, style="dim"))
+            return
+        if max_cost is not None and price is None:
+            console.print(
+                Text(f"--max-cost needs a price for {name}: set CIDOC_PRICES (0 for local).", "red")
+            )
+            raise typer.Exit(2)
+        try:
+            llm = create_provider(settings, name, provider="oai" if provider == "oai" else "gemini")
+        except (MissingGeminiKeyError, MissingOAIBaseUrlError, ValueError) as exc:
+            console.print(Text(str(exc), style="red"))
+            raise typer.Exit(2) from None
+        guard = CostGuard(max_cost, price) if max_cost is not None and price else None
+        ctx = RunContext(
+            provider=llm,
+            prompt=prompt,
+            cache=cache,
+            annotator=annotator,
+            out_path=out_path,
+            data_dir=data_dir,
+            clock=lambda: datetime.now(UTC),
+            guard=guard,
+        )
+
+        def progress(task: AnnotationTask, repeat: int, outcome: str) -> None:
+            console.print(Text(f"job {task.candidate.job_id} #{repeat}: {outcome}"), soft_wrap=True)
+
+        try:
+            summary = run_annotation(ctx, tasks, repeats, progress)
+        except BudgetExceededError as exc:
+            console.print(Text(f"Stopped: {exc}. Labels so far are kept.", style="yellow"))
+            raise typer.Exit(1) from None
+    except MixedPromptVersionError as exc:
+        console.print(Text(str(exc), style="red"))
+        raise typer.Exit(2) from None
+    except KeyboardInterrupt:
+        console.print("[yellow]Interrupted; labels so far are kept. Rerun to resume.[/yellow]")
+        raise typer.Exit(130) from None
+
+    api_errors = sum(f.api_error for f in summary.failures)
+    invalid = len(summary.failures) - api_errors
+    spent = f", ${guard.spent:.6f} spent" if guard is not None else ""
+    console.print(
+        f"Done: {summary.labeled} labeled ({summary.cached} from cache), {summary.calls} calls,"
+        f" {summary.already_done} already done, {invalid} invalid answers,"
+        f" {api_errors} API errors{spent}."
+    )
+    console.print(f"Compare: cidoc agreement --b {out_path}")
+    if summary.failures:
+        raise typer.Exit(1)

@@ -1,0 +1,255 @@
+"""`cidoc annotate-llm`: registration, options and end-to-end runs with a fake provider."""
+
+import gzip
+import json
+import re
+from dataclasses import asdict
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+import pytest
+from typer.testing import CliRunner
+
+from cidoc.cli import app
+from cidoc.config import Settings
+from cidoc.db import DB_FILENAME, connect
+from cidoc.labeling.labels import Label, load_labels
+from cidoc.llm.base import StructuredResponse, Usage
+from cidoc.miner.discover import RepoInfo, save_repo
+from cidoc.miner.runs import FailedJob, insert_failure
+
+OPTIONS = (
+    "--provider",
+    "--model",
+    "--split",
+    "--manifest",
+    "--all",
+    "--repeats",
+    "--max-cost",
+    "--dry-run",
+    "--allow-same-model",
+    "--with-fix",
+)
+LOG = "".join(
+    f"2026-10-01T00:00:00Z {line}\n"
+    for line in ["##[group]Run flutter build apk", "error: foo not found", "##[error]exit 1"]
+)
+ANSWER = {
+    "category": "dependency_resolution",
+    "root_cause": "pub get: foo has no matching version",
+    "evidence_lines": [2],
+    "confidence": 2,
+    "rule": "Q4 dependency_resolution: version solving failed",
+}
+OUT = "labels_llm-oai-fake-model.jsonl"
+ANSI = re.compile(r"\x1b\[[0-9;]*m")
+
+
+def invoke(args: list[str]) -> tuple[int, str]:
+    result = CliRunner().invoke(app, args, terminal_width=200, env={"COLUMNS": "200"})
+    return result.exit_code, " ".join(ANSI.sub("", result.output).split())
+
+
+class FakeProvider:
+    def __init__(self) -> None:
+        self.calls = 0
+        self.users: list[str] = []
+
+    @property
+    def model(self) -> str:
+        return "fake-model"
+
+    def generate_structured(
+        self, system: str, user: str, schema: dict[str, Any]
+    ) -> StructuredResponse:
+        self.calls += 1
+        self.users.append(user)
+        return StructuredResponse(json.dumps(ANSWER), True, "stop", None, Usage(1000, 50, 0.1))
+
+
+@pytest.fixture
+def env(data_dir: Path) -> Path:
+    conn = connect(data_dir / DB_FILENAME)
+    save_repo(conn, RepoInfo("o/app", 1, "main"), datetime(2026, 11, 1, tzinfo=UTC))
+    labels = []
+    for job_id, split in ((1, "test2"), (2, "test2"), (3, "dev")):
+        log_path = f"logs/o__app/{job_id}.log.gz"
+        (data_dir / log_path).parent.mkdir(parents=True, exist_ok=True)
+        (data_dir / log_path).write_bytes(gzip.compress(LOG.encode()))
+        insert_failure(
+            conn,
+            FailedJob(
+                job_id=job_id,
+                repo="o/app",
+                run_id=job_id * 10,
+                workflow_name="CI",
+                workflow_path=".github/workflows/ci.yml",
+                event="push",
+                head_branch="main",
+                head_sha="a" * 40,
+                fix_sha="b" * 40,
+                failed_steps=["Run flutter build apk"],
+                runner_os="Linux",
+                created_at="2026-10-20T00:00:00Z",
+                log_path=log_path,
+                log_bytes=1,
+                redactions=0,
+            ),
+        )
+        labels.append(
+            Label(
+                job_id,
+                "o/app",
+                job_id * 10,
+                "other",
+                "HUMAN-ROOT-CAUSE-never-in-prompt",
+                [2],
+                3,
+                log_path,
+                "2026-11-01",
+                hint="infra_flaky",
+                split=split,
+            )
+        )
+    conn.close()
+    (data_dir / "labels.jsonl").write_text(
+        "".join(json.dumps(asdict(lbl)) + "\n" for lbl in labels), encoding="utf-8"
+    )
+    return data_dir
+
+
+@pytest.fixture
+def fake(monkeypatch: pytest.MonkeyPatch) -> FakeProvider:
+    provider = FakeProvider()
+
+    def create(settings: Settings, model: str | None = None, provider_name: str = "") -> Any:
+        return provider
+
+    monkeypatch.setattr(
+        "cidoc.cli.create_provider",
+        lambda settings, model=None, provider="gemini": create(settings),
+    )
+    return provider
+
+
+# --- registration --------------------------------------------------------------------
+
+
+def test_root_help_lists_annotate_llm() -> None:
+    code, out = invoke(["--help"])
+
+    assert code == 0, out
+    assert "annotate-llm" in out
+
+
+def test_annotate_llm_help_shows_every_option() -> None:
+    code, out = invoke(["annotate-llm", "--help"])
+
+    assert code == 0, out
+    for option in OPTIONS:
+        assert option in out, option
+
+
+# --- runs ----------------------------------------------------------------------------
+
+RUN = ["annotate-llm", "--provider", "oai", "--model", "fake-model"]
+
+
+def test_all_labels_the_split_and_never_touches_labels_jsonl(env: Path, fake: FakeProvider) -> None:
+    human_before = (env / "labels.jsonl").read_bytes()
+
+    code, out = invoke([*RUN, "--all", "--repeats", "2"])
+
+    assert code == 0, out
+    assert "Done: 4 labeled (0 from cache), 4 calls" in out
+    labels = load_labels(env / OUT)
+    assert [(lbl.job_id, lbl.repeat, lbl.split) for lbl in labels] == [
+        (1, 0, "test2"),
+        (1, 1, "test2"),
+        (2, 0, "test2"),
+        (2, 1, "test2"),
+    ]
+    assert {lbl.annotator for lbl in labels} == {"llm-oai-fake-model"}
+    assert (env / "labels.jsonl").read_bytes() == human_before
+    assert all("HUMAN-ROOT-CAUSE" not in u and "infra_flaky" not in u for u in fake.users)
+
+    code, out = invoke([*RUN, "--all", "--repeats", "2"])
+    assert code == 0, out
+    assert "0 calls, 4 already done" in out
+
+
+def test_manifest_labels_exactly_its_jobs(env: Path, fake: FakeProvider) -> None:
+    manifest = env / "sample_bob.json"
+    manifest.write_text(
+        json.dumps(
+            {
+                "annotator": "bob",
+                "split": "test2",
+                "sample": 1,
+                "seed": 42,
+                "job_ids": [2],
+                "labels_sha256": "",
+                "created_at": "2026-11-29",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    code, out = invoke([*RUN, "--manifest", str(manifest)])
+
+    assert code == 0, out
+    assert [lbl.job_id for lbl in load_labels(env / OUT)] == [2]
+
+    code, out = invoke([*RUN, "--manifest", str(manifest), "--split", "dev"])
+    assert code == 2
+    assert "samples the test2 split, not --split dev" in out
+
+
+@pytest.mark.parametrize(
+    ("args", "message"),
+    [
+        ([*RUN], "Give --manifest <file> or --all"),
+        ([*RUN, "--all", "--manifest", "x.json"], "Give --manifest <file> or --all"),
+        (["annotate-llm", "--provider", "oai", "--all"], "--provider oai needs --model"),
+        (["annotate-llm", "--provider", "claude", "--all"], "--provider must be one of"),
+        ([*RUN, "--all", "--split", "nope"], "--split must be one of"),
+        ([*RUN, "--all", "--max-cost", "1"], "--max-cost needs a price for fake-model"),
+    ],
+)
+def test_usage_errors(env: Path, fake: FakeProvider, args: list[str], message: str) -> None:
+    code, out = invoke(args)
+
+    assert code == 2, out
+    assert message in out
+    assert fake.calls == 0
+    assert not (env / OUT).exists()
+
+
+def test_gemini_with_the_analyzer_model_needs_allow_same_model(
+    env: Path, fake: FakeProvider
+) -> None:
+    code, out = invoke(["annotate-llm", "--provider", "gemini", "--all"])
+    assert code == 2
+    assert "Refusing" in out
+    assert "weakens the independence" in out
+    assert fake.calls == 0
+
+    code, out = invoke(["annotate-llm", "--provider", "gemini", "--all", "--allow-same-model"])
+    assert code == 0, out
+    assert "Warning:" in out
+    assert "weakens the independence" in out
+
+
+def test_dry_run_calls_no_model(env: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def refuse(*args: object, **kwargs: object) -> None:
+        raise AssertionError("dry run must not create a provider")
+
+    monkeypatch.setattr("cidoc.cli.create_provider", refuse)
+
+    code, out = invoke([*RUN, "--all", "--repeats", "3", "--dry-run"])
+
+    assert code == 0, out
+    assert "dry run: fake-model" in out
+    assert re.search(r"API calls\W+6\b", out)
+    assert not (env / OUT).exists()
