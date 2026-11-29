@@ -44,6 +44,31 @@ def llm_annotator_name(provider: str, model: str) -> str:
     return f"{head}-{digest}"
 
 
+# Checked in order against the lowercased model name with any "org/" prefix removed.
+_FAMILIES: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
+    (family, re.compile(pattern))
+    for family, pattern in (
+        ("gemini", r"^gemini"),
+        ("gemma", r"^gemma"),
+        ("openai", r"^(gpt|o\d|chatgpt)"),
+        ("claude", r"^claude"),
+        ("llama", r"^(llama|meta-llama|codellama)"),
+        ("qwen", r"^(qwen|qwq)"),
+        ("mistral", r"^(mistral|mixtral|codestral|ministral|magistral)"),
+        ("deepseek", r"^deepseek"),
+        ("phi", r"^phi"),
+    )
+)
+ANALYZER_FAMILY = "gemini"
+"""The family of the system under test (the analyzer)."""
+
+
+def model_family(model: str) -> str:
+    """The model family from its name ("qwen2.5:7b" -> "qwen"), or "unknown"."""
+    bare = model.lower().rsplit("/", 1)[-1]
+    return next((family for family, rx in _FAMILIES if rx.match(bare)), "unknown")
+
+
 class ProtectedPathError(ValueError):
     """The output path is (or points at) the human labels file."""
 
@@ -131,6 +156,8 @@ class RunContext:
     clock: Callable[[], datetime]
     guard: CostGuard | None = None
     refresh: bool = False
+    retry_invalid: bool = False
+    """Ignore cached answers that failed validation and ask again."""
 
 
 def _item_key(
@@ -159,6 +186,7 @@ def plan_annotation(
     data_dir: Path,
     tasks: Iterable[AnnotationTask],
     repeats: int,
+    retry_invalid: bool = False,
 ) -> AnnotationPlan:
     """What run_annotation would do, without calling the model (for --dry-run)."""
     guard_output_path(out_path, data_dir)
@@ -171,7 +199,8 @@ def plan_annotation(
                 already += 1
                 continue
             item, key = _item_key(prompt, task, model, repeat)
-            if cache.get(key) is not None:
+            hit = cache.get(key)
+            if hit is not None and not (retry_invalid and hit.annotation is None):
                 cached += 1
             else:
                 calls.append(estimate_call(prompt.system, item.user))
@@ -183,7 +212,7 @@ def _ask(ctx: RunContext, task: AnnotationTask, repeat: int) -> tuple[CachedAnsw
     item, key = _item_key(ctx.prompt, task, ctx.provider.model, repeat)
     if not ctx.refresh:
         hit = ctx.cache.get(key)
-        if hit is not None:
+        if hit is not None and not (ctx.retry_invalid and hit.annotation is None):
             return hit, True
     if ctx.guard is not None:
         ctx.guard.check(estimate_call(ctx.prompt.system, item.user))
@@ -228,6 +257,7 @@ def to_label(ctx: RunContext, task: AnnotationTask, repeat: int, a: Annotation) 
         repeat=repeat,
         prompt_version=ctx.prompt.version,
         rule=a.rule,
+        model_family=model_family(ctx.provider.model),
     )
 
 

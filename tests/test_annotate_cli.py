@@ -30,6 +30,7 @@ OPTIONS = (
     "--dry-run",
     "--allow-same-model",
     "--with-fix",
+    "--retry-invalid",
 )
 LOG = "".join(
     f"2026-10-01T00:00:00Z {line}\n"
@@ -55,10 +56,11 @@ class FakeProvider:
     def __init__(self) -> None:
         self.calls = 0
         self.users: list[str] = []
+        self.model_name = "fake-model"
 
     @property
     def model(self) -> str:
-        return "fake-model"
+        return self.model_name
 
     def generate_structured(
         self, system: str, user: str, schema: dict[str, Any]
@@ -121,15 +123,15 @@ def env(data_dir: Path) -> Path:
 
 @pytest.fixture
 def fake(monkeypatch: pytest.MonkeyPatch) -> FakeProvider:
+    """The provider annotate-llm gets; it reports the model it was created for."""
     provider = FakeProvider()
 
-    def create(settings: Settings, model: str | None = None, provider_name: str = "") -> Any:
-        return provider
+    def create(settings: Settings, model: str | None = None, provider: str = "gemini") -> Any:
+        fake_provider.model_name = model or settings.cidoc_model
+        return fake_provider
 
-    monkeypatch.setattr(
-        "cidoc.cli.create_provider",
-        lambda settings, model=None, provider="gemini": create(settings),
-    )
+    fake_provider = provider
+    monkeypatch.setattr("cidoc.cli.create_provider", create)
     return provider
 
 
@@ -253,3 +255,62 @@ def test_dry_run_calls_no_model(env: Path, monkeypatch: pytest.MonkeyPatch) -> N
     assert "dry run: fake-model" in out
     assert re.search(r"API calls\W+6\b", out)
     assert not (env / OUT).exists()
+
+
+def test_any_gemini_model_gets_the_independence_warning(env: Path, fake: FakeProvider) -> None:
+    code, out = invoke(["annotate-llm", "--provider", "gemini", "--model", "gemini-9-pro", "--all"])
+
+    assert code == 0, out
+    assert "Warning: gemini-9-pro is a gemini model, the same family as the analyzer" in out
+    assert "Refusing" not in out
+    assert "(gemini family)" in out
+    labels = load_labels(env / "labels_llm-gemini-gemini-9-pro.jsonl")
+    assert {lbl.model_family for lbl in labels} == {"gemini"}
+
+
+def test_gemini_through_an_openai_endpoint_is_checked_too(env: Path, fake: FakeProvider) -> None:
+    code, out = invoke(
+        ["annotate-llm", "--provider", "oai", "--model", "gemini-3.5-flash-lite", "--all"]
+    )
+    assert code == 2
+    assert "Refusing" in out
+
+    code, out = invoke(["annotate-llm", "--provider", "oai", "--model", "gemini-9-pro", "--all"])
+    assert code == 0, out
+    assert "same family as the analyzer" in out
+
+
+def test_other_families_get_no_warning(env: Path, fake: FakeProvider) -> None:
+    code, out = invoke(["annotate-llm", "--provider", "oai", "--model", "qwen2.5:7b", "--all"])
+
+    assert code == 0, out
+    assert "Warning" not in out
+    assert "(qwen family)" in out
+    assert {lbl.model_family for lbl in load_labels(env / "labels_llm-oai-qwen2-5-7b.jsonl")} == {
+        "qwen"
+    }
+
+
+def test_retry_invalid_flag_reasks_invalid_answers(env: Path, fake: FakeProvider) -> None:
+    replies = [json.dumps({**ANSWER, "evidence_lines": [99]}), json.dumps(ANSWER)]
+
+    def answer(system: str, user: str, schema: dict[str, Any]) -> StructuredResponse:
+        fake.calls += 1
+        return StructuredResponse(
+            replies.pop(0) if replies else json.dumps(ANSWER), True, "stop", None, Usage(1, 1, 0.1)
+        )
+
+    fake.generate_structured = answer  # type: ignore[method-assign]
+
+    code, out = invoke([*RUN, "--all"])
+    assert code == 1, out
+    assert "1 invalid answers" in out
+
+    code, out = invoke([*RUN, "--all"])
+    assert code == 1
+    assert fake.calls == 2  # cached invalid answer: no new call
+
+    code, out = invoke([*RUN, "--all", "--retry-invalid"])
+    assert code == 0, out
+    assert fake.calls == 3
+    assert sorted(lbl.job_id for lbl in load_labels(env / OUT)) == [1, 2]

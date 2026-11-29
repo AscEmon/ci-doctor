@@ -22,6 +22,8 @@ from cidoc.annotator.runner import (
     append_llm_label,
     guard_output_path,
     llm_annotator_name,
+    model_family,
+    plan_annotation,
     run_annotation,
 )
 from cidoc.db import DB_FILENAME, connect
@@ -199,6 +201,7 @@ def test_repeats_write_labels_with_annotator_fields(data_dir: Path) -> None:
         repeat=0,
         prompt_version=PROMPT.version,
         rule="Q4 dependency_resolution: version solving failed",
+        model_family="unknown",
     )
     assert labels[2].split == "dev"
 
@@ -354,3 +357,57 @@ def test_label_json_round_trip_keeps_llm_fields(data_dir: Path) -> None:
         "rule": ANSWER["rule"],
     }
     assert asdict(load_labels(data_dir / "labels_llm-fake-model.jsonl")[0])["repeat"] == 0
+
+
+# --- model family and --retry-invalid ------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("model", "family"),
+    [
+        ("gemini-3.5-flash-lite", "gemini"),
+        ("models/gemini-2.5-pro", "gemini"),
+        ("gemma3:12b", "gemma"),
+        ("qwen2.5:7b", "qwen"),
+        ("Qwen/Qwen2.5-72B-Instruct", "qwen"),
+        ("llama3.1:8b", "llama"),
+        ("meta-llama/Llama-3.3-70B", "llama"),
+        ("mistral-small", "mistral"),
+        ("gpt-4.1-mini", "openai"),
+        ("deepseek-r1:14b", "deepseek"),
+        ("my-finetune", "unknown"),
+    ],
+)
+def test_model_family(model: str, family: str) -> None:
+    assert model_family(model) == family
+
+
+def test_labels_record_the_model_family(data_dir: Path) -> None:
+    ctx = context(data_dir, FakeProvider())
+
+    run_annotation(ctx, [task(1)], repeats=1)
+
+    assert load_labels(ctx.out_path)[0].model_family == "unknown"  # "fake-model"
+
+
+def test_retry_invalid_asks_again_only_for_invalid_cached_answers(data_dir: Path) -> None:
+    invalid = json.dumps({**ANSWER, "confidence": 9})
+    provider = FakeProvider([invalid, json.dumps(ANSWER), json.dumps(ANSWER)])
+    ctx = context(data_dir, provider)
+    first = run_annotation(ctx, [task(1), task(2)], repeats=1)
+    assert ([f.job_id for f in first.failures], first.labeled) == ([1], 1)
+
+    plain = run_annotation(ctx, [task(1), task(2)], repeats=1)
+    assert provider.calls == 2  # default rerun: free, job 1 still invalid from cache
+    assert [f.job_id for f in plain.failures] == [1]
+
+    plan = plan_annotation(
+        PROMPT, ctx.cache, "fake-model", ctx.out_path, data_dir, [task(1), task(2)], 1, True
+    )
+    assert (len(plan.calls), plan.cached, plan.already_done) == (1, 0, 1)
+
+    retry = RunContext(**{**ctx.__dict__, "retry_invalid": True})
+    again = run_annotation(retry, [task(1), task(2)], repeats=1)
+    assert provider.calls == 3  # only job 1 asked again; job 2 already written
+    assert (again.labeled, again.failures, again.already_done) == (1, [], 1)
+    assert sorted(lbl.job_id for lbl in load_labels(ctx.out_path)) == [1, 2]

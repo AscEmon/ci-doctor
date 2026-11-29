@@ -39,12 +39,14 @@ from cidoc.annotator.fix import fetch_fix_summary, load_fix_shas
 from cidoc.annotator.prompt import DEFAULT_TOKEN_BUDGET as ANNOTATOR_TOKEN_BUDGET
 from cidoc.annotator.prompt import FixSummary, load_annotator_prompt
 from cidoc.annotator.runner import (
+    ANALYZER_FAMILY,
     AnnotationTask,
     MixedPromptVersionError,
     ProtectedPathError,
     RunContext,
     guard_output_path,
     llm_annotator_name,
+    model_family,
     plan_annotation,
     run_annotation,
 )
@@ -1452,6 +1454,13 @@ def annotate_llm(
     token_budget: Annotated[
         int, typer.Option(min=500, help="Estimated tokens of log excerpt per job.")
     ] = ANNOTATOR_TOKEN_BUDGET,
+    retry_invalid: Annotated[
+        bool,
+        typer.Option(
+            "--retry-invalid",
+            help="Ask again for jobs whose cached answer failed validation (costs calls).",
+        ),
+    ] = False,
 ) -> None:
     """LLM annotator experiment: label human-labeled jobs blind, for agreement only.
 
@@ -1474,15 +1483,22 @@ def annotate_llm(
         console.print("[red]--provider oai needs --model.[/red]")
         raise typer.Exit(2)
     name = model or settings.cidoc_model
-    if provider == "gemini" and name == settings.cidoc_model:
-        warning = (
-            f"{name} is also the analyzer's default model (CIDOC_MODEL): the same model"
+    family = model_family(name)
+    if name == settings.cidoc_model:
+        same = (
+            f"{name} is the analyzer's default model (CIDOC_MODEL): the same model"
             " labeling and being scored weakens the independence of the annotation."
         )
         if not allow_same_model:
-            console.print(f"[red]Refusing: {warning} Use another model, or --allow-same-model.")
+            console.print(f"[red]Refusing: {same} Use another model, or --allow-same-model.")
             raise typer.Exit(2)
-        console.print(f"[yellow]Warning: {warning}[/yellow]")
+        console.print(f"[yellow]Warning: {same}[/yellow]")
+    elif family == ANALYZER_FAMILY:
+        console.print(
+            f"[yellow]Warning: {name} is a {family} model, the same family as the analyzer"
+            f" ({settings.cidoc_model}): this weakens the independence of the annotation."
+            " Prefer a different model family.[/yellow]"
+        )
 
     annotator = llm_annotator_name(provider, name)
     out_path = data_dir / annotator_filename(annotator)
@@ -1549,12 +1565,14 @@ def annotate_llm(
     price = settings.price_for(name)
     rpm = settings.cidoc_oai_rpm if provider == "oai" else settings.cidoc_rpm
     console.print(
-        f"Annotator {annotator}: {len(tasks)} jobs x {repeats} repeats, prompt"
+        f"Annotator {annotator} ({family} family): {len(tasks)} jobs x {repeats} repeats, prompt"
         f" {prompt.version}{' (with fix summary)' if with_fix else ''}. Output: {out_path}"
     )
     try:
         if dry_run:
-            plan = plan_annotation(prompt, cache, name, out_path, data_dir, tasks, repeats)
+            plan = plan_annotation(
+                prompt, cache, name, out_path, data_dir, tasks, repeats, retry_invalid
+            )
             estimate = estimate_run(plan.calls, plan.cached, price, rpm)
             render_estimate(console, name, estimate, rpm, plan.calls, price, max_cost)
             notes = [f"Already in {out_path.name}: {plan.already_done} (job, repeat) pairs."]
@@ -1583,6 +1601,7 @@ def annotate_llm(
             data_dir=data_dir,
             clock=lambda: datetime.now(UTC),
             guard=guard,
+            retry_invalid=retry_invalid,
         )
 
         def progress(task: AnnotationTask, repeat: int, outcome: str) -> None:

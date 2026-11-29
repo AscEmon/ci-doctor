@@ -110,6 +110,8 @@ class Label:
     """LLM annotator only: the annotator prompt version that produced it."""
     rule: str | None = None
     """LLM annotator only: the decision question and definition it cited."""
+    model_family: str | None = None
+    """LLM annotator only: the model's family (gemini, qwen, llama, ...), for reporting."""
 
 
 def label_from_record(record: dict[str, Any]) -> Label:
