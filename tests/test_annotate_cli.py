@@ -11,6 +11,7 @@ from typing import Any
 import pytest
 from typer.testing import CliRunner
 
+from cidoc.analyze.preprocess import estimate_tokens
 from cidoc.cli import app, context_length_hint
 from cidoc.config import Settings
 from cidoc.db import DB_FILENAME, connect
@@ -58,6 +59,8 @@ def invoke(args: list[str]) -> tuple[int, str]:
 
 class FakeProvider:
     def __init__(self) -> None:
+        self.counted: int | None = None
+        """Prompt tokens to report; None reports our own estimate (no cap)."""
         self.calls = 0
         self.users: list[str] = []
         self.model_name = "fake-model"
@@ -71,7 +74,8 @@ class FakeProvider:
     ) -> StructuredResponse:
         self.calls += 1
         self.users.append(user)
-        return StructuredResponse(json.dumps(ANSWER), True, "stop", None, Usage(1000, 50, 0.1))
+        counted = self.counted or estimate_tokens(system) + estimate_tokens(user)
+        return StructuredResponse(json.dumps(ANSWER), True, "stop", None, Usage(counted, 50, 0.1))
 
 
 @pytest.fixture
@@ -301,7 +305,7 @@ def test_retry_invalid_flag_reasks_invalid_answers(env: Path, fake: FakeProvider
     def answer(system: str, user: str, schema: dict[str, Any]) -> StructuredResponse:
         fake.calls += 1
         return StructuredResponse(
-            replies.pop(0) if replies else json.dumps(ANSWER), True, "stop", None, Usage(1, 1, 0.1)
+            replies.pop(0) if replies else json.dumps(ANSWER), True, "stop", None, Usage(0, 1, 0.1)
         )
 
     fake.generate_structured = answer  # type: ignore[method-assign]
@@ -352,6 +356,25 @@ def test_truncated_prompts_print_the_context_hint(
 @pytest.mark.parametrize(("tokens", "size"), [(1000, 2048), (6000, 8192), (7000, 16384)])
 def test_context_length_hint(tokens: int, size: int) -> None:
     assert context_length_hint(tokens) == size
+
+
+def test_a_capped_context_stops_the_run_with_the_restart_hint(
+    env: Path, fake: FakeProvider
+) -> None:
+    longer = LOG + "".join(f"2026-10-01T00:00:01Z output {i}\n" for i in range(30))
+    (env / "logs/o__app/2.log.gz").write_bytes(gzip.compress(longer.encode()))
+    fake.counted = 2050
+
+    code, out = invoke([*RUN, "--all", "--repeats", "2"])
+
+    assert code == 1, out
+    assert "Stopped: server context window is capped at ~2050 tokens" in out
+    assert "3 calls were counted at 2050 prompt tokens" in out
+    assert re.search(r"OLLAMA_CONTEXT_LENGTH=\d+ ollama serve", out)
+    assert "lower --token-budget (now 8000)" in out
+    assert "cidoc annotate-llm --provider oai --model fake-model --purge" in out
+    assert fake.calls == 3  # job 1 twice, then job 2 revealed the cap
+    assert [lbl.prompt_tokens for lbl in load_labels(env / OUT)] == [2050, 2050]
 
 
 # --- --purge -------------------------------------------------------------------------

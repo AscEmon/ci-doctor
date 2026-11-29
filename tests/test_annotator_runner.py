@@ -10,12 +10,15 @@ from typing import Any
 import pytest
 
 from cidoc.analyze.costguard import BudgetExceededError, CostGuard
+from cidoc.analyze.preprocess import estimate_tokens
 from cidoc.analyze.prompt import GUIDELINE_PATH
 from cidoc.annotator.cache import AnnotationCache, CachedAnswer, annotation_key, input_hash
 from cidoc.annotator.fix import fetch_fix_summary, load_fix_shas
 from cidoc.annotator.prompt import HEADER_LAYOUT, FixSummary, build_annotator_prompt
 from cidoc.annotator.runner import (
     AnnotationTask,
+    CapDetector,
+    ContextCapError,
     MixedPromptVersionError,
     ProtectedPathError,
     RunContext,
@@ -73,8 +76,12 @@ def task(job_id: int, split: str = "test2", log: str = LOG) -> AnnotationTask:
 
 
 class FakeProvider:
-    def __init__(self, replies: list[str | Exception] | None = None) -> None:
+    def __init__(
+        self, replies: list[str | Exception] | None = None, counted: int | None = None
+    ) -> None:
         self.replies = replies
+        self.counted = counted
+        """Prompt tokens to report; None reports our own estimate (no cap)."""
         self.calls = 0
 
     @property
@@ -90,7 +97,16 @@ class FakeProvider:
             reply = self.replies.pop(0)
         if isinstance(reply, Exception):
             raise reply
-        return StructuredResponse(reply, True, "stop", None, Usage(1000, 100, 0.1))
+        # Reports what a server with a big enough context window would count.
+        counted = self.counted or estimate_tokens(system) + estimate_tokens(user)
+        return StructuredResponse(reply, True, "stop", None, Usage(counted, 100, 0.1))
+
+
+def sent(job_id: int) -> int:
+    """Our estimate of the prompt for `job_id`: what FakeProvider reports as counted."""
+    return estimate_tokens(PROMPT.system) + estimate_tokens(
+        PROMPT.build(candidate(job_id), LOG).user
+    )
 
 
 @pytest.fixture
@@ -204,6 +220,8 @@ def test_repeats_write_labels_with_annotator_fields(data_dir: Path) -> None:
         prompt_version=PROMPT.version,
         rule="Q4 dependency_resolution: version solving failed",
         model_family="unknown",
+        prompt_tokens=estimate_tokens(PROMPT.system)
+        + estimate_tokens(PROMPT.build(candidate(1), LOG).user),
     )
     assert labels[2].split == "dev"
 
@@ -253,7 +271,7 @@ def test_budget_is_charged_per_call(data_dir: Path) -> None:
 
     run_annotation(context(data_dir, FakeProvider(), guard), [task(1)], repeats=1)
 
-    assert guard.spent == pytest.approx(1100 / 1_000_000)
+    assert guard.spent == pytest.approx((sent(1) + 100) / 1_000_000)
 
 
 def test_output_from_another_prompt_version_is_refused(data_dir: Path) -> None:
@@ -511,3 +529,85 @@ def test_plan_purge_refuses_names_that_are_not_llm_annotators(tmp_path: Path) ->
     for name in ("bob", "main", "human"):
         with pytest.raises(ProtectedPathError, match="not an LLM annotator"):
             plan_purge(tmp_path, name, "m")
+
+
+# --- context cap: the same prompt_tokens for prompts of different sizes -----------------
+
+
+def long_log(lines: int) -> str:
+    return LOG + "".join(f"2026-10-01T00:00:01Z step output {i}\n" for i in range(lines))
+
+
+def test_cap_detector() -> None:
+    caps = CapDetector()
+    assert caps.add(2050, 9000) is None
+    assert caps.add(2050, 9000) is None
+    assert caps.add(2050, 9000) is None  # same prompt three times: no evidence of a cap
+    assert caps.add(2050, 7000) == 2050
+
+    caps = CapDetector()
+    assert [caps.add(0, e) for e in (1, 2, 3, 4)] == [None] * 4  # nothing reported
+    assert [caps.add(c, e) for c, e in ((10, 1), (20, 2), (30, 3))] == [None] * 3
+    assert caps.max_expected == 4
+
+
+def test_labels_store_the_servers_prompt_tokens(data_dir: Path) -> None:
+    ctx = context(data_dir, FakeProvider(counted=1234))
+
+    run_annotation(ctx, [task(1)], repeats=2)
+
+    assert [lbl.prompt_tokens for lbl in load_labels(ctx.out_path)] == [1234, 1234]
+
+
+def test_a_capped_server_stops_the_run(data_dir: Path) -> None:
+    provider = FakeProvider(counted=2050)
+    ctx = context(data_dir, provider)
+    tasks = [task(1), task(2, log=long_log(20)), task(3, log=long_log(40)), task(4)]
+
+    with pytest.raises(ContextCapError, match="server context window is capped at ~2050 tokens"):
+        run_annotation(ctx, tasks, repeats=1)
+
+    assert provider.calls == 3  # stopped at the third call, job 4 never asked
+    labels = load_labels(ctx.out_path)
+    assert [(lbl.job_id, lbl.prompt_tokens) for lbl in labels] == [(1, 2050), (2, 2050)]
+
+
+def test_cap_error_carries_the_run_so_far(data_dir: Path) -> None:
+    ctx = context(data_dir, FakeProvider(counted=2050))
+    tasks = [task(1), task(2, log=long_log(20)), task(3, log=long_log(40))]
+
+    with pytest.raises(ContextCapError) as caught:
+        run_annotation(ctx, tasks, repeats=1)
+
+    assert (caught.value.cap, caught.value.calls) == (2050, 3)
+    longest = PROMPT.build(candidate(3), long_log(40)).user
+    assert caught.value.max_expected == estimate_tokens(PROMPT.system) + estimate_tokens(longest)
+    assert caught.value.summary.labeled == 2
+
+
+def test_truncated_calls_count_towards_the_cap(data_dir: Path) -> None:
+    truncated = [PromptTruncatedError(2050, 9000, Usage(2050, 5, 0.1)) for _ in range(2)]
+    provider = FakeProvider([*truncated], counted=2050)
+    ctx = context(data_dir, provider)
+
+    with pytest.raises(ContextCapError):
+        run_annotation(ctx, [task(1), task(2, log=long_log(20)), task(3)], repeats=1)
+
+
+def test_repeats_of_one_prompt_at_one_count_are_not_a_cap(data_dir: Path) -> None:
+    ctx = context(data_dir, FakeProvider(counted=2050))
+
+    summary = run_annotation(ctx, [task(1)], repeats=4)
+
+    assert (summary.labeled, summary.failures) == (4, [])
+
+
+def test_cached_answers_do_not_count_towards_the_cap(data_dir: Path) -> None:
+    ctx = context(data_dir, FakeProvider(counted=2050))
+    tasks = [task(1), task(2, log=long_log(20))]
+    run_annotation(ctx, tasks, repeats=1)
+    ctx.out_path.unlink()  # labels gone, answers still cached
+
+    summary = run_annotation(ctx, [*tasks, task(3)], repeats=1)  # one new call only
+
+    assert (summary.labeled, summary.cached, summary.calls) == (3, 2, 1)

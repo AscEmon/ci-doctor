@@ -126,6 +126,9 @@ class Label:
     """Second annotator only: seconds from showing the job to the answer (label or skip)."""
     warnings: list[str] | None = None
     """LLM annotator only: what was changed to accept its answer (e.g. evidence lines cut)."""
+    prompt_tokens: int | None = None
+    """LLM annotator only: prompt tokens the server reported for the answer (None if it
+    reported none). Shows whether the server saw the whole prompt."""
 
 
 def label_from_record(record: dict[str, Any]) -> Label:

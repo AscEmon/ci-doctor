@@ -15,6 +15,7 @@ from datetime import datetime
 from pathlib import Path
 
 from cidoc.analyze.costguard import CallEstimate, CostGuard, estimate_call
+from cidoc.analyze.preprocess import estimate_tokens
 from cidoc.annotator.cache import AnnotationCache, CachedAnswer, annotation_key, input_hash
 from cidoc.annotator.prompt import AnnotatorInput, AnnotatorPrompt, FixSummary
 from cidoc.annotator.request import InvalidAnnotationError, parse_annotation, request_annotation
@@ -198,6 +199,46 @@ class RunSummary:
     failures: list[ItemFailure] = field(default_factory=list)
 
 
+CAP_MIN_CALLS = 3
+"""Calls reporting the same prompt_tokens for differently sized prompts that mean a cap."""
+
+
+class ContextCapError(LLMError):
+    """Several calls with different prompts were counted at the same number of prompt
+    tokens: the server cuts every prompt to a fixed context window. Every answer from
+    this server is suspect, including those that passed the truncation ratio check."""
+
+    def __init__(self, cap: int, calls: int, max_expected: int, summary: "RunSummary") -> None:
+        super().__init__(f"server context window is capped at ~{cap} tokens")
+        self.cap = cap
+        self.calls = calls
+        self.max_expected = max_expected
+        """Largest estimated prompt seen, to size the context window."""
+        self.summary = summary
+        """What the run did before it stopped."""
+
+
+@dataclass
+class CapDetector:
+    """Watches the server's prompt_tokens against our estimates, call by call."""
+
+    min_calls: int = CAP_MIN_CALLS
+    _estimates: dict[int, list[int]] = field(default_factory=dict)
+    max_expected: int = 0
+
+    def add(self, counted: int, expected: int) -> int | None:
+        """The capped size once `min_calls` calls were counted at `counted` tokens while
+        our estimates for them differ; else None. A server that reports 0 is ignored."""
+        self.max_expected = max(self.max_expected, expected)
+        if counted <= 0:
+            return None
+        seen = self._estimates.setdefault(counted, [])
+        seen.append(expected)
+        if len(seen) >= self.min_calls and len(set(seen)) > 1:
+            return counted
+        return None
+
+
 @dataclass(frozen=True)
 class RunContext:
     provider: LLMProvider
@@ -294,9 +335,10 @@ def _meta(
     }
 
 
-def _ask(ctx: RunContext, task: AnnotationTask, repeat: int) -> tuple[CachedAnswer, bool]:
+def _ask(
+    ctx: RunContext, task: AnnotationTask, repeat: int, item: AnnotatorInput, key: str
+) -> tuple[CachedAnswer, bool]:
     """(answer, from_cache). Raises LLMError (not cached) or BudgetExceededError."""
-    item, key = _item_key(ctx.prompt, task, ctx.provider.model, repeat)
     if not ctx.refresh:
         hit = ctx.cache.get(key)
         if hit is not None:
@@ -327,6 +369,7 @@ def to_label(
     repeat: int,
     a: Annotation,
     warnings: list[str] | None = None,
+    prompt_tokens: int = 0,
 ) -> Label:
     c = task.candidate
     return Label(
@@ -346,6 +389,7 @@ def to_label(
         rule=a.rule,
         model_family=model_family(ctx.provider.model),
         warnings=warnings or None,
+        prompt_tokens=prompt_tokens or None,
     )
 
 
@@ -357,20 +401,30 @@ def run_annotation(
 ) -> RunSummary:
     """Annotate each task `repeats` times (repeat 0 first), skipping pairs already written.
 
-    An API error is recorded and the run goes on; BudgetExceededError stops it.
+    An API error is recorded and the run goes on; BudgetExceededError stops it, and so
+    does ContextCapError (before the answer that revealed the cap is written).
     `on_item(task, repeat, outcome)` reports progress.
     """
     guard_output_path(ctx.out_path, ctx.data_dir)
     done = done_entries(ctx.out_path, ctx.prompt.version)
     summary = RunSummary()
+    caps = CapDetector()
+
+    def watch(counted: int, expected: int) -> None:
+        cap = caps.add(counted, expected)
+        if cap is not None:
+            raise ContextCapError(cap, caps.min_calls, caps.max_expected, summary)
+
     for task in tasks:
         job_id = task.candidate.job_id
         for repeat in range(repeats):
             if (job_id, repeat) in done:
                 summary.already_done += 1
                 continue
+            item, key = _item_key(ctx.prompt, task, ctx.provider.model, repeat)
+            expected = estimate_tokens(ctx.prompt.system) + estimate_tokens(item.user)
             try:
-                answer, cached = _ask(ctx, task, repeat)
+                answer, cached = _ask(ctx, task, repeat, item, key)
             except PromptTruncatedError as exc:
                 # An answer to a cut prompt: invalid, billed, and not cached (a bigger
                 # context window or a smaller --token-budget can fix it).
@@ -382,6 +436,7 @@ def run_annotation(
                 summary.failures.append(ItemFailure(job_id, repeat, str(exc), api_error=False))
                 if on_item:
                     on_item(task, repeat, f"invalid: {exc}")
+                watch(exc.counted, expected)
                 continue
             except LLMError as exc:
                 summary.failures.append(ItemFailure(job_id, repeat, str(exc), api_error=True))
@@ -389,6 +444,8 @@ def run_annotation(
                     on_item(task, repeat, f"API error: {exc}")
                 continue
             summary.calls += not cached
+            if not cached:
+                watch(answer.usage.input_tokens, expected)
             if answer.annotation is None:
                 reason = answer.failure or "invalid answer"
                 summary.failures.append(ItemFailure(job_id, repeat, reason, api_error=False))
@@ -398,7 +455,9 @@ def run_annotation(
             append_llm_label(
                 ctx.out_path,
                 ctx.data_dir,
-                to_label(ctx, task, repeat, answer.annotation, answer.warnings),
+                to_label(
+                    ctx, task, repeat, answer.annotation, answer.warnings, answer.usage.input_tokens
+                ),
             )
             summary.labeled += 1
             summary.cached += cached

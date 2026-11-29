@@ -31,7 +31,8 @@ truth (section 6).
 | LLM annotator | `cidoc annotate-llm --provider oai\|gemini --model <m> --split test2 (--manifest <file> \| --all)` | `data/labels_llm-<provider>-<model>.jsonl` |
 
 `data/` is never committed. Every record in an annotator file carries the `annotator`
-name; LLM records also carry `prompt_version`, `repeat`, `rule` and `model_family`; second
+name; LLM records also carry `prompt_version`, `repeat`, `rule`, `model_family` and
+`prompt_tokens` (as reported by the server); second
 human records carry `seconds` (time from showing the job to the answer). `labels.jsonl`
 also holds the main labeler's skip records (annotator `main`, see section 7); the
 annotator name `main` is reserved.
@@ -157,6 +158,11 @@ Notes:
   used in all pairwise numbers.
 - Answers are cached; reruns are free. An answer that failed validation is cached too and
   is asked again only with `--retry-invalid`.
+- A server that cuts prompts to fit a small context window is caught two ways: an answer
+  whose reported `prompt_tokens` is far below our estimate is rejected, and a run stops
+  once 3 calls with prompts of different sizes report the same `prompt_tokens` ("server
+  context window is capped at ~N tokens"). Answers from such a server are all suspect;
+  purge the run, restart the server with a larger context window, and run again.
 - A run that cannot be trusted (for example one made with a too-small server context
   window) is discarded with `cidoc annotate-llm --provider <p> --model <m> --purge`: it
   deletes that annotator's output file and its cached answers for every prompt version,

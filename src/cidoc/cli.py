@@ -41,6 +41,7 @@ from cidoc.annotator.prompt import FixSummary, load_annotator_prompt
 from cidoc.annotator.runner import (
     ANALYZER_FAMILY,
     AnnotationTask,
+    ContextCapError,
     MixedPromptVersionError,
     ProtectedPathError,
     PurgePlan,
@@ -1801,6 +1802,23 @@ def annotate_llm(
             summary = run_annotation(ctx, tasks, repeats, progress)
         except BudgetExceededError as exc:
             console.print(Text(f"Stopped: {exc}. Labels so far are kept.", style="yellow"))
+            raise typer.Exit(1) from None
+        except ContextCapError as exc:
+            context = context_length_hint(exc.max_expected)
+            console.print(
+                Text(
+                    f"Stopped: {exc}: {exc.calls} calls were counted at {exc.cap} prompt tokens"
+                    " although their prompts differ in size, so the server cuts every prompt"
+                    f" (largest prompt ~{exc.max_expected} tokens). Every answer from this"
+                    " server is suspect. Restart Ollama with a larger context window (e.g."
+                    f" OLLAMA_CONTEXT_LENGTH={context} ollama serve) or lower --token-budget"
+                    f" (now {token_budget}), discard this run with"
+                    f" `cidoc annotate-llm --provider {provider} --model {name} --purge`,"
+                    " and run again.",
+                    style="red",
+                ),
+                soft_wrap=True,
+            )
             raise typer.Exit(1) from None
     except MixedPromptVersionError as exc:
         console.print(Text(str(exc), style="red"))
