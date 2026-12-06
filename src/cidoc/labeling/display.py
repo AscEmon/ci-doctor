@@ -177,7 +177,8 @@ def render_multi_agreement(
         matrix.add_row(row, *cells)
     console.print(matrix)
 
-    pairs = Table(title="pairs", title_justify="left")
+    title = "pairs" if result.jobs is None else f"pairs, within the {result.jobs} manifest jobs"
+    pairs = Table(title=title, title_justify="left")
     for column in ("A", "B", "both answered", "skipped by either", "compared", "raw", "kappa"):
         pairs.add_column(column, justify="left" if column in ("A", "B") else "right")
     for p in result.pairs:

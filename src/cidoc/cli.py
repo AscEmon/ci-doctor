@@ -1629,6 +1629,14 @@ def agreement(
             " (default: labels.jsonl if given, else the first file).",
         ),
     ] = None,
+    manifest: Annotated[
+        Path | None,
+        typer.Option(
+            "--manifest",
+            help="With --files: compare only the jobs in this sample manifest"
+            " (e.g. data/sample_<name>.json), in every pair.",
+        ),
+    ] = None,
     max_rows: Annotated[int, typer.Option(min=0, help="Max disagreements to list (0 = all).")] = 0,
 ) -> None:
     """Inter-annotator agreement.
@@ -1642,11 +1650,12 @@ def agreement(
         if a is not None or b is not None:
             console.print("[red]Use --files or --a/--b, not both.[/red]")
             raise typer.Exit(2)
-        multi_agreement(paths, main_file, max_rows or None)
+        multi_agreement(paths, main_file, max_rows or None, manifest)
         return
-    if main_file is not None:
-        console.print("[red]--main applies to --files.[/red]")
-        raise typer.Exit(2)
+    for flag, given in (("--main", main_file), ("--manifest", manifest)):
+        if given is not None:
+            console.print(f"[red]{flag} applies to --files.[/red]")
+            raise typer.Exit(2)
     if b is None:
         console.print("[red]Give --b, the second annotator's labels file (or --files).[/red]")
         raise typer.Exit(2)
@@ -1679,7 +1688,24 @@ def report_sample_progress(labels_path: Path, labeled: set[int], who: str) -> No
     console.print(line + ".")
 
 
-def multi_agreement(paths: list[Path], main_file: Path | None, max_rows: int | None) -> None:
+def manifest_jobs(path: Path) -> frozenset[int]:
+    """The job ids of a sample manifest; exits 2 when it is missing or unreadable."""
+    if not path.exists():
+        console.print(f"[red]{path} does not exist.[/red]")
+        raise typer.Exit(2)
+    try:
+        return frozenset(load_manifest(path).job_ids)
+    except ManifestError as exc:
+        console.print(Text(str(exc), style="red"))
+        raise typer.Exit(2) from None
+
+
+def multi_agreement(
+    paths: list[Path],
+    main_file: Path | None,
+    max_rows: int | None,
+    manifest: Path | None = None,
+) -> None:
     if len(paths) < 2:
         console.print("[red]--files needs at least two label files.[/red]")
         raise typer.Exit(2)
@@ -1695,6 +1721,7 @@ def multi_agreement(paths: list[Path], main_file: Path | None, max_rows: int | N
     elif main_file.resolve() not in {p.resolve() for p in paths}:
         console.print(f"[red]--main {main_file} is not one of --files.[/red]")
         raise typer.Exit(2)
+    jobs = manifest_jobs(manifest) if manifest is not None else None
 
     loaded: list[AnnotatorFile] = []
     main_name = ""
@@ -1707,7 +1734,16 @@ def multi_agreement(paths: list[Path], main_file: Path | None, max_rows: int | N
         loaded.append(build_annotator(name, str(path), load_labels(path)))
         if path.resolve() == main_file.resolve():
             main_name = name
-    render_multi_agreement(console, compute_multi_agreement(loaded, main_name), max_rows)
+    result = compute_multi_agreement(loaded, main_name, jobs)
+    if jobs is not None:
+        console.print(f"Restricted every pair to the {len(jobs)} jobs in {manifest}.")
+    render_multi_agreement(console, result, max_rows)
+    if jobs is not None:
+        for pair in result.pairs:
+            console.print(
+                f"{pair.a} vs {pair.b}: {pair.agreement.n} of {len(jobs)} manifest jobs compared"
+                f" ({pair.shared} answered by both, {pair.skipped} skipped by either)."
+            )
     for path, annotator_file in zip(paths, loaded, strict=True):
         report_sample_progress(path, set(annotator_file.primary), annotator_file.name)
 

@@ -8,11 +8,13 @@
   category ("skip" included), and Fleiss' kappa across the repeats.
 - Calibration: per stated confidence 1-3, how often the annotator agrees with the main
   (human) file, over jobs neither skipped.
+- Job filter (--manifest): every annotator, so every pair and statistic, is first
+  restricted to the manifest's jobs.
 """
 
 from collections import Counter, defaultdict
 from collections.abc import Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from itertools import combinations
 
 from cidoc.annotator.schema import SKIP
@@ -118,6 +120,8 @@ class MultiAgreement:
     main: str
     annotators: list[AnnotatorStats]
     pairs: list[PairAgreement] = field(default_factory=list)
+    jobs: int | None = None
+    """Size of the job set everything was restricted to, or None without a filter."""
 
     def pair(self, a: str, b: str) -> PairAgreement | None:
         return next((p for p in self.pairs if {p.a, p.b} == {a, b}), None)
@@ -164,6 +168,15 @@ def self_consistency(repeats: dict[int, dict[int, str]]) -> SelfConsistency | No
     )
 
 
+def restrict(annotator: AnnotatorFile, jobs: frozenset[int]) -> AnnotatorFile:
+    """The same annotator with only the given jobs, answers and repeats alike."""
+    return replace(
+        annotator,
+        primary={j: lbl for j, lbl in annotator.primary.items() if j in jobs},
+        repeats={j: reps for j, reps in annotator.repeats.items() if j in jobs},
+    )
+
+
 def _answered(primary: dict[int, Label]) -> dict[int, Label]:
     return {j: lbl for j, lbl in primary.items() if lbl.category != SKIP}
 
@@ -192,8 +205,15 @@ def calibration(annotator: AnnotatorFile, main: AnnotatorFile) -> dict[int, Cali
     return {level: CalibrationBucket(len(hits), sum(hits)) for level, hits in buckets.items()}
 
 
-def compute_multi_agreement(files: Sequence[AnnotatorFile], main: str) -> MultiAgreement:
-    """Pairwise agreement for every pair, plus per-annotator skips, consistency, calibration."""
+def compute_multi_agreement(
+    files: Sequence[AnnotatorFile], main: str, jobs: frozenset[int] | None = None
+) -> MultiAgreement:
+    """Pairwise agreement for every pair, plus per-annotator skips, consistency, calibration.
+
+    With `jobs`, every annotator is first restricted to those jobs.
+    """
+    if jobs is not None:
+        files = [restrict(f, jobs) for f in files]
     by_name = {f.name: f for f in files}
     main_file = by_name[main]
     stats = [
@@ -209,4 +229,9 @@ def compute_multi_agreement(files: Sequence[AnnotatorFile], main: str) -> MultiA
         for f in files
     ]
     pairs = [pair_agreement(a, b) for a, b in combinations(files, 2)]
-    return MultiAgreement(main=main, annotators=stats, pairs=pairs)
+    return MultiAgreement(
+        main=main,
+        annotators=stats,
+        pairs=pairs,
+        jobs=None if jobs is None else len(jobs),
+    )

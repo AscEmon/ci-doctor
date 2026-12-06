@@ -10,6 +10,7 @@ from typer.testing import CliRunner
 
 from cidoc.cli import app
 from cidoc.labeling.labels import Label
+from cidoc.labeling.manifest import SampleManifest, write_manifest
 from cidoc.labeling.multi_agreement import (
     MultiAgreement,
     annotator_name,
@@ -278,3 +279,86 @@ def test_human_skips_count_like_llm_skips() -> None:
     calibration = stats["bob"].calibration
     assert calibration is not None
     assert sum(b.n for b in calibration.values()) == 3  # the skip is not calibrated
+
+
+# --- --manifest job filter -----------------------------------------------------------
+
+
+def test_jobs_filter_restricts_every_annotator_and_pair() -> None:
+    files = [
+        build_annotator("human", "labels.jsonl", HUMAN),
+        build_annotator("bob", "labels_bob.jsonl", BOB),
+        build_annotator("llm-oai-qwen", "labels_llm-oai-qwen.jsonl", LLM),
+    ]
+
+    r = compute_multi_agreement(files, "human", frozenset({2, 4, 99}))
+
+    assert r.jobs == 3
+    stats = {a.name: a for a in r.annotators}
+    assert (stats["human"].answered, stats["bob"].answered) == (2, 1)
+    llm = stats["llm-oai-qwen"]
+    assert llm.consistency is not None
+    assert (llm.consistency.items, llm.consistency.all_agree) == (2, 1)
+    human_llm = r.pair("human", "llm-oai-qwen")
+    assert human_llm is not None
+    assert (human_llm.shared, human_llm.skipped, human_llm.agreement.n) == (2, 0, 2)
+    human_bob = r.pair("human", "bob")
+    assert human_bob is not None
+    assert (human_bob.shared, human_bob.agreement.n) == (1, 1)
+
+
+def test_no_jobs_filter_reports_none() -> None:
+    assert result().jobs is None
+
+
+def write_manifest_file(path: Path, job_ids: list[int]) -> Path:
+    write_manifest(
+        path,
+        SampleManifest(
+            annotator="bob",
+            split="test2",
+            sample=len(job_ids),
+            seed=42,
+            job_ids=job_ids,
+            labels_sha256="",
+            created_at="2026-12-06",
+        ),
+    )
+    return path
+
+
+def test_files_with_manifest_reports_jobs_compared_per_pair(
+    files: list[Path], data_dir: Path
+) -> None:
+    manifest = write_manifest_file(data_dir / "sample_x.json", [1, 2, 3])
+
+    code, out = invoke(["agreement", "--files", *map(str, files), "--manifest", str(manifest)])
+
+    assert code == 0, out
+    assert f"Restricted every pair to the 3 jobs in {manifest}" in out
+    assert "pairs, within the 3 manifest jobs" in out
+    assert "bob vs human: 3 of 3 manifest jobs compared (3 answered by both, 0 skipped" in out
+    assert (
+        "human vs llm-oai-qwen: 2 of 3 manifest jobs compared (3 answered by both, 1 skipped" in out
+    )
+
+
+@pytest.mark.parametrize("content", [None, "not json"])
+def test_manifest_missing_or_invalid(
+    files: list[Path], data_dir: Path, content: str | None
+) -> None:
+    manifest = data_dir / "sample_x.json"
+    if content is not None:
+        manifest.write_text(content, encoding="utf-8")
+
+    code, out = invoke(["agreement", "--files", *map(str, files), "--manifest", str(manifest)])
+
+    assert code == 2
+    assert ("does not exist" if content is None else "not a valid sample manifest") in out
+
+
+def test_manifest_applies_to_files_only(files: list[Path]) -> None:
+    code, out = invoke(["agreement", "--b", str(files[0]), "--manifest", "m.json"])
+
+    assert code == 2
+    assert "--manifest applies to --files" in out
