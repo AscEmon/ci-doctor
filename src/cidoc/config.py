@@ -37,6 +37,8 @@ class Settings(BaseSettings):
     cidoc_model: str = DEFAULT_MODEL
     cidoc_rpm: PositiveInt = 10
     """Requests per minute sent to the LLM API."""
+    cidoc_claude_bin: str = "claude"
+    """The Claude Code CLI used by --model claude-cli:<model>."""
     cidoc_token_budget: PositiveInt = DEFAULT_TOKEN_BUDGET
     """Estimated tokens of preprocessed log sent per analysis."""
     cidoc_agent_max_input: PositiveInt = 80_000

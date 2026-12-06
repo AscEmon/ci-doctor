@@ -154,3 +154,8 @@ class RateLimitedError(TransientError):
 
 class ServerUnavailableError(TransientError):
     """HTTP 500/502/503/504: the service failed or was overloaded, not the request."""
+
+
+class UsageLimitError(LLMError):
+    """The account's usage limit or quota is used up: retrying now cannot help, so a run
+    stops cleanly (finished items are cached) instead of retrying."""

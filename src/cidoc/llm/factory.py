@@ -4,6 +4,7 @@ from typing import Literal
 
 from cidoc.config import Settings, require_gemini_key, require_oai_base_url
 from cidoc.llm.base import LLMProvider, ToolCallingProvider
+from cidoc.llm.claude_cli import ClaudeCliProvider, cli_model, is_claude_cli_model
 from cidoc.llm.gemini import GeminiProvider
 from cidoc.llm.openai_compat import OpenAICompatibleProvider
 
@@ -36,7 +37,12 @@ def create_provider(
     settings: Settings, model: str | None = None, provider: ProviderName = "gemini"
 ) -> LLMProvider:
     """The provider for `model` (Gemini default: CIDOC_MODEL). Fails clearly when the
-    provider is not configured (no Gemini key, no CIDOC_OAI_BASE_URL)."""
+    provider is not configured (no Gemini key, no CIDOC_OAI_BASE_URL). A model named
+    claude-cli:<model> is the local Claude Code CLI, whatever `provider` says."""
+    if model and is_claude_cli_model(model):
+        return ClaudeCliProvider(
+            cli_model(model), rpm=settings.cidoc_rpm, binary=settings.cidoc_claude_bin
+        )
     if provider == "oai":
         return _oai(settings, model)
     return _gemini(settings, model)
@@ -44,4 +50,6 @@ def create_provider(
 
 def create_tool_provider(settings: Settings, model: str | None = None) -> ToolCallingProvider:
     """The function-calling provider for the agent; same model, key and RPM limit."""
+    if model and is_claude_cli_model(model):
+        raise ValueError("the agent needs a Gemini model; claude-cli has no tool calling here")
     return _gemini(settings, model)

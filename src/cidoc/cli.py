@@ -160,7 +160,8 @@ from cidoc.labeling.session import (
     render_header,
     run_session,
 )
-from cidoc.llm.base import LLMError
+from cidoc.llm.base import LLMError, UsageLimitError
+from cidoc.llm.claude_cli import ClaudeCliProvider, is_claude_cli_model
 from cidoc.llm.factory import PROVIDERS, create_provider, create_tool_provider
 from cidoc.logview import build_focus_view, build_view, clean_log, read_log
 from cidoc.miner.discover import RepoInfo, discover
@@ -388,6 +389,9 @@ def eval_command(
         raise typer.Exit(2) from None
     name = model or settings.cidoc_model
     baseline = name == REGEX_BASELINE
+    if agent and is_claude_cli_model(name):
+        console.print("[red]--agent needs a Gemini model; claude-cli has no tool calling.[/red]")
+        raise typer.Exit(2)
     if baseline and agent:
         console.print(f"[red]--agent needs an LLM model, not {REGEX_BASELINE}.[/red]")
         raise typer.Exit(2)
@@ -450,6 +454,7 @@ def eval_command(
 
     predictor: Predictor
     github: GitHubClient | None = None
+    cli_info: tuple[str, str] | None = None
     not_cached: list[int] = []
     if baseline:
         predictor, prompt_version, run_budget = RegexBaseline(), None, None
@@ -499,9 +504,19 @@ def eval_command(
     else:
         try:
             provider = create_provider(settings, name)
-        except MissingGeminiKeyError as exc:
+        except (MissingGeminiKeyError, ValueError) as exc:
             console.print(Text(str(exc), style="red"))
             raise typer.Exit(2) from None
+        if isinstance(provider, ClaudeCliProvider):
+            try:
+                cli_info = (provider.cli_version, provider.system_prompt_method)
+            except LLMError as exc:
+                console.print(Text(str(exc), style="red"))
+                raise typer.Exit(2) from None
+            console.print(
+                f"[dim]claude CLI {cli_info[0]}; system prompt via {cli_info[1]};"
+                " isolated temp dir, no tools, no MCP, one session per call.[/dim]"
+            )
         if max_cost is not None and price is not None:
             provider = BudgetedProvider(provider, CostGuard(max_cost, price))
         predictor = LLMPredictor(provider, prompt, cache, budget, refresh=refresh)
@@ -513,7 +528,7 @@ def eval_command(
             loaded.cases,
             predictor,
             on_item=lambda n, item: render_item(console, n, total, item),
-            stop_on=(BudgetExceededError,),
+            stop_on=(BudgetExceededError, UsageLimitError),
         )
     finally:
         if github is not None:
@@ -533,6 +548,8 @@ def eval_command(
         agent=setup is not None,
         tools=setup.tools if setup else None,
         max_steps=setup.limits.max_steps if setup else None,
+        cli_version=cli_info[0] if cli_info else None,
+        system_prompt_method=cli_info[1] if cli_info else None,
         labels_file=str(labels_file) if labels_file is not None else None,
         manifest=str(manifest) if manifest is not None else None,
         not_cached=not_cached,
@@ -679,7 +696,7 @@ def analyze(
 
     try:
         provider = create_provider(settings, model)
-    except MissingGeminiKeyError as exc:
+    except (MissingGeminiKeyError, ValueError) as exc:
         console.print(Text(str(exc), style="red"))
         raise typer.Exit(2) from None
     price = settings.price_for(provider.model)

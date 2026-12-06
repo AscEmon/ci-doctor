@@ -47,6 +47,10 @@ class RunInfo:
     """Agent runs: the tools offered (for ablations)."""
     max_steps: int | None = None
     """Agent runs: the tool-call limit per item."""
+    cli_version: str | None = None
+    """claude-cli runs: `claude --version` of the CLI that answered."""
+    system_prompt_method: str | None = None
+    """claude-cli runs: how the analyzer prompt reached the model (system-prompt-flag)."""
     labels_file: str | None = None
     """The labels scored against when not labels.jsonl (`--labels`); None for labels.jsonl."""
     manifest: str | None = None
