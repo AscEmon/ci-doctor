@@ -38,6 +38,15 @@ from tests.test_llm import (
     server_error,
 )
 
+
+@pytest.fixture(autouse=True)
+def no_real_settings(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Never read the developer's .env (it may set CIDOC_REQUEST_TIMEOUT) or real keys."""
+    monkeypatch.chdir(tmp_path)
+    for name in ("GEMINI_API_KEY", "CIDOC_MODEL", "CIDOC_RPM", "CIDOC_REQUEST_TIMEOUT"):
+        monkeypatch.delenv(name, raising=False)
+
+
 PER_MINUTE_ID = "GenerateRequestsPerMinutePerProjectPerModel-FreeTier"
 PER_DAY_ID = "GenerateRequestsPerDayPerProjectPerModel-FreeTier"
 
