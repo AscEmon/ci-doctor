@@ -80,6 +80,25 @@ from cidoc.eval.runner import (
     run_eval,
 )
 from cidoc.github_client import GitHubClient
+from cidoc.labeling.adjudicate import (
+    ADJUDICATED_FILENAME,
+    RESOLUTIONS,
+    LLMLabelsError,
+    agreed_record,
+    answers,
+    append_record,
+    check_human_labels,
+    guard_adjudication_output,
+    load_records,
+    resolution_counts,
+    run_adjudication,
+)
+from cidoc.labeling.adjudicate import (
+    ProtectedPathError as AdjudicationPathError,
+)
+from cidoc.labeling.adjudicate import (
+    plan as adjudication_plan,
+)
 from cidoc.labeling.agreement import compute_agreement
 from cidoc.labeling.display import render_agreement, render_multi_agreement
 from cidoc.labeling.freeze import (
@@ -1678,6 +1697,109 @@ def label_verify_frozen() -> None:
         raise typer.Exit(1)
 
 
+@app.command("adjudicate")
+def adjudicate(
+    a: Annotated[
+        Path | None,
+        typer.Option("--a", help="Annotator A's labels (default: <data_dir>/labels.jsonl)."),
+    ] = None,
+    b: Annotated[
+        Path | None,
+        typer.Option("--b", help="Annotator B's labels, e.g. data/labels_<name>.jsonl."),
+    ] = None,
+    manifest: Annotated[
+        Path | None,
+        typer.Option("--manifest", help="The sample both labeled, e.g. data/sample_<name>.json."),
+    ] = None,
+    out: Annotated[
+        Path | None,
+        typer.Option(
+            "--out", help=f"Where adjudications go (default: <data_dir>/{ADJUDICATED_FILENAME})."
+        ),
+    ] = None,
+) -> None:
+    """Resolve the manifest jobs where two human annotators disagree or either skipped.
+
+    Agreements are copied automatically (resolved_to "agreed"). For each other job, see
+    the log and both answers, pick the final category, who was right (a, b, n new, s skip)
+    and a one-line reason. Never shows model predictions or LLM labels; never writes
+    labels.jsonl or either input file. Resumable.
+    """
+    data_dir = get_settings().data_dir
+    a = a if a is not None else data_dir / LABELS_FILENAME
+    if b is None or manifest is None:
+        console.print("[red]Give --b (annotator B's labels) and --manifest.[/red]")
+        raise typer.Exit(2)
+    out_path = out if out is not None else data_dir / ADJUDICATED_FILENAME
+    for path in (a, b):
+        if not path.exists():
+            console.print(f"[red]{path} does not exist.[/red]")
+            raise typer.Exit(2)
+    try:
+        guard_adjudication_output(out_path, [a, b], data_dir)
+        a_labels, b_labels = load_labels(a), load_labels(b)
+        check_human_labels(a, a_labels)
+        check_human_labels(b, b_labels)
+    except (AdjudicationPathError, LLMLabelsError) as exc:
+        console.print(Text(str(exc), style="red"))
+        raise typer.Exit(2) from None
+    job_ids = manifest_jobs_in_order(manifest)
+    work = adjudication_plan(answers(a_labels), answers(b_labels), job_ids)
+    if work.unanswered:
+        console.print(
+            f"[yellow]{len(work.unanswered)} manifest jobs are not answered by both and are"
+            f" left out: {', '.join(map(str, work.unanswered))}[/yellow]"
+        )
+    done = {r["job_id"] for r in load_records(out_path)}
+    now = datetime.now(UTC)
+    copied = [p for p in work.agreed if p.job_id not in done]
+    for pair in copied:
+        append_record(out_path, [a, b], data_dir, agreed_record(pair, now))
+    remaining = [p for p in work.disputed if p.job_id not in done]
+    console.print(
+        f"{len(work.pairs)} jobs answered by both: {len(work.agreed)} agreed"
+        f" ({len(copied)} copied now), {len(work.disputed)} to adjudicate,"
+        f" {len(work.disputed) - len(remaining)} done. Saving to {out_path}."
+    )
+    quit_early = False
+    if remaining:
+        console.print(
+            "[dim]Only A's and B's answers are shown: no model prediction, hint or LLM label.[/dim]"
+        )
+        result = run_adjudication(
+            console,
+            remaining,
+            data_dir,
+            out_path,
+            [a, b],
+            open_db,
+            getch=typer.getchar,
+            ask=console.input,
+            clock=lambda: datetime.now(UTC),
+        )
+        quit_early = result.quit
+    counts = resolution_counts(load_records(out_path), [p.job_id for p in work.disputed])
+    left = len(work.disputed) - sum(counts.values())
+    summary = ", ".join(f"{name} {counts[name]}" for name in RESOLUTIONS)
+    status = "Stopped" if quit_early else "Done"
+    console.print(
+        f"{status}: resolved to {summary}; {len(work.agreed)} agreed; {left} to go."
+        + (" Run the same command again to resume." if left else "")
+    )
+
+
+def manifest_jobs_in_order(path: Path) -> list[int]:
+    """The job ids of a sample manifest, in its order; exits 2 when missing or unreadable."""
+    if not path.exists():
+        console.print(f"[red]{path} does not exist.[/red]")
+        raise typer.Exit(2)
+    try:
+        return list(load_manifest(path).job_ids)
+    except ManifestError as exc:
+        console.print(Text(str(exc), style="red"))
+        raise typer.Exit(2) from None
+
+
 @app.command("agreement")
 def agreement(
     a: Annotated[
@@ -1768,14 +1890,7 @@ def report_sample_progress(labels_path: Path, labeled: set[int], who: str) -> No
 
 def manifest_jobs(path: Path) -> frozenset[int]:
     """The job ids of a sample manifest; exits 2 when it is missing or unreadable."""
-    if not path.exists():
-        console.print(f"[red]{path} does not exist.[/red]")
-        raise typer.Exit(2)
-    try:
-        return frozenset(load_manifest(path).job_ids)
-    except ManifestError as exc:
-        console.print(Text(str(exc), style="red"))
-        raise typer.Exit(2) from None
+    return frozenset(manifest_jobs_in_order(path))
 
 
 def multi_agreement(
