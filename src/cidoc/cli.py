@@ -2,7 +2,7 @@
 
 import random
 import sqlite3
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from datetime import UTC, datetime
 from importlib.metadata import version
 from pathlib import Path
@@ -72,6 +72,7 @@ from cidoc.eval.results import RunInfo, load_run, run_path, write_run
 from cidoc.eval.runner import (
     ALL_SPLITS,
     AgentPredictor,
+    CachedPredictor,
     LLMPredictor,
     load_cases,
     plan_agent_run,
@@ -272,6 +273,22 @@ def eval_command(
             help="With --agent: only these tools, or none (default all).",
         ),
     ] = None,
+    labels_file: Annotated[
+        Path | None,
+        typer.Option(
+            "--labels",
+            help="Score against another annotator's labels (e.g. data/labels_<name>.jsonl)"
+            " instead of labels.jsonl, using cached predictions only: no API calls."
+            " Their skips are left out.",
+        ),
+    ] = None,
+    manifest: Annotated[
+        Path | None,
+        typer.Option(
+            "--manifest",
+            help="Score only the jobs in this sample manifest (e.g. data/sample_<name>.json).",
+        ),
+    ] = None,
 ) -> None:
     """Score a model against the human labels and save the run to data/eval_runs/.
 
@@ -293,6 +310,18 @@ def eval_command(
     if not agent and (max_steps is not None or tools is not None):
         console.print("[red]--max-steps and --tools only apply to --agent.[/red]")
         raise typer.Exit(2)
+    if (labels_file is not None or manifest is not None) and (show or compare):
+        console.print("[red]--labels and --manifest apply to a run, not --show/--compare.[/red]")
+        raise typer.Exit(2)
+    if labels_file is not None and (refresh or dry_run):
+        console.print(
+            "[red]--labels scores cached predictions only: no --refresh or --dry-run.[/red]"
+        )
+        raise typer.Exit(2)
+    if labels_file is not None and not labels_file.exists():
+        console.print(f"[red]{labels_file} does not exist.[/red]")
+        raise typer.Exit(2)
+    jobs = eval_manifest_jobs(manifest, split) if manifest is not None else None
     try:
         tool_names = parse_tool_names(tools)
     except UnknownToolError as exc:
@@ -353,7 +382,14 @@ def eval_command(
         console.print(Text(f"--max-cost needs a price for {name}: set CIDOC_PRICES.", "red"))
         raise typer.Exit(2)
 
-    loaded = load_cases(settings.data_dir, open_db, limit, split)
+    loaded = load_cases(settings.data_dir, open_db, limit, split, labels_file, jobs)
+    if jobs is not None:
+        source = labels_file or settings.data_dir / LABELS_FILENAME
+        console.print(
+            f"{manifest}: {loaded.labels_total} of {len(jobs)} jobs have a {split} label in"
+            f" {source}; {len(jobs) - loaded.labels_total} skipped or unlabeled there"
+            " are left out."
+        )
     if loaded.missing:
         console.print(
             f"[yellow]{len(loaded.missing)} labeled jobs have no log and are not scored:[/yellow]"
@@ -395,8 +431,31 @@ def eval_command(
 
     predictor: Predictor
     github: GitHubClient | None = None
+    not_cached: list[int] = []
     if baseline:
         predictor, prompt_version, run_budget = RegexBaseline(), None, None
+    elif labels_file is not None:
+        cached_only = CachedPredictor(name, prompt, cache, budget, agent=setup, open_db=open_db)
+        hits = [case for case in loaded.cases if cached_only.cached(case.source)]
+        hit_ids = {case.label.job_id for case in hits}
+        not_cached = [
+            case.label.job_id for case in loaded.cases if case.label.job_id not in hit_ids
+        ]
+        if not_cached:
+            console.print(
+                f"[yellow]{len(not_cached)} jobs have no cached prediction from {name} and are"
+                " not scored (--labels makes no API calls):[/yellow]"
+                f" {', '.join(map(str, not_cached))}"
+                f"\n[yellow]Score them first: cidoc eval --model {name} --split {split}"
+                f"{' --agent' if agent else ''}[/yellow]"
+            )
+        if not hits:
+            console.print(f"[red]No cached predictions from {name} to score.[/red]")
+            raise typer.Exit(1)
+        loaded = replace(loaded, cases=hits)
+        predictor = cached_only
+        prompt_version = setup.prompt.version if setup else prompt.version
+        run_budget = budget
     elif setup is not None:
         try:
             tool_provider = create_tool_provider(settings, name)
@@ -455,6 +514,9 @@ def eval_command(
         agent=setup is not None,
         tools=setup.tools if setup else None,
         max_steps=setup.limits.max_steps if setup else None,
+        labels_file=str(labels_file) if labels_file is not None else None,
+        manifest=str(manifest) if manifest is not None else None,
+        not_cached=not_cached,
     )
     path = run_path(settings.data_dir, predictor.name, datetime.now(UTC), agent=info.agent)
     write_run(path, info, outcome.items, metrics)
@@ -478,8 +540,24 @@ def eval_command(
     console.print(f"Saved {path}")
     if outcome.interrupted:
         raise typer.Exit(130)
-    if outcome.stopped or outcome.errored:
+    if outcome.stopped or outcome.errored or not_cached:
         raise typer.Exit(1)
+
+
+def eval_manifest_jobs(path: Path, split: str) -> frozenset[int]:
+    """The job ids of a manifest for `cidoc eval --split`; exits 2 on a split mismatch."""
+    if not path.exists():
+        console.print(f"[red]{path} does not exist.[/red]")
+        raise typer.Exit(2)
+    try:
+        saved = load_manifest(path)
+    except ManifestError as exc:
+        console.print(Text(str(exc), style="red"))
+        raise typer.Exit(2) from None
+    if split not in (ALL_SPLITS, saved.split):
+        console.print(f"[red]{path} samples the {saved.split} split, not --split {split}.[/red]")
+        raise typer.Exit(2)
+    return frozenset(saved.job_ids)
 
 
 @app.command("analyze")

@@ -24,9 +24,10 @@ from cidoc.analyze.costguard import BudgetExceededError, CallEstimate, estimate_
 from cidoc.analyze.inputs import AnalysisInput, InputError, from_job_id
 from cidoc.analyze.preprocess import PreprocessedLog, preprocess
 from cidoc.analyze.prompt import Prompt
+from cidoc.annotator.schema import SKIP
 from cidoc.eval.baseline import Predictor
 from cidoc.eval.metrics import EvalItem
-from cidoc.labeling.labels import DEV_SPLIT, LABELS_FILENAME, Label, load_labels, newest_labels
+from cidoc.labeling.labels import CATEGORIES, DEV_SPLIT, LABELS_FILENAME, Label, load_labels
 from cidoc.llm.base import LLMProvider, ToolCallingProvider
 from cidoc.llm.pricing import Price
 
@@ -48,20 +49,39 @@ class Cases:
     """Labeled jobs whose log could not be read."""
 
 
+def newest_answers(labels: list[Label]) -> dict[int, Label]:
+    """Like newest_labels, but a newer "skip" (an LLM or second annotator's answer) drops
+    the job instead of letting an older answer stand, as in `cidoc agreement`."""
+    newest: dict[int, Label] = {}
+    for label in labels:
+        if label.category in (*CATEGORIES, SKIP) and label.repeat in (None, 0):
+            newest.pop(label.job_id, None)  # keep file order of the newest
+            newest[label.job_id] = label
+    return {job: lbl for job, lbl in newest.items() if lbl.category != SKIP}
+
+
 def load_cases(
     data_dir: Path,
     open_db: Callable[[], sqlite3.Connection],
     limit: int | None = None,
     split: str = DEV_SPLIT,
+    labels_path: Path | None = None,
+    jobs: frozenset[int] | None = None,
 ) -> Cases:
     """Every non-skipped label (newest per job) in `split`, in file order, with its stored log.
 
     `split` is "dev", "test1", "test2" or "all"; the newest label decides a job's split. Skips are
-    never written to labels.jsonl; a record whose category is not in the taxonomy is
-    treated as skipped too.
+    never written to labels.jsonl; a record whose category is not in the taxonomy (such as
+    another annotator's "skip") is treated as skipped too. `labels_path` scores another
+    annotator's file instead of labels.jsonl; `jobs` keeps only those jobs (a manifest).
     """
-    newest = newest_labels(load_labels(data_dir / LABELS_FILENAME))
-    labels = [lbl for lbl in newest.values() if split in (ALL_SPLITS, lbl.split)]
+    path = labels_path if labels_path is not None else data_dir / LABELS_FILENAME
+    newest = newest_answers(load_labels(path))
+    labels = [
+        lbl
+        for lbl in newest.values()
+        if split in (ALL_SPLITS, lbl.split) and (jobs is None or lbl.job_id in jobs)
+    ]
     if limit is not None:
         labels = labels[:limit]
     cases: list[EvalCase] = []
@@ -99,6 +119,55 @@ class LLMPredictor:
     def predict(self, source: AnalysisInput) -> AnalysisResult:
         log = self.preprocess(source)
         return analyze_cached(self.provider, log, self.prompt, self.cache, refresh=self.refresh)
+
+
+class NotCachedError(LookupError):
+    """A cache-only predictor has no saved prediction for this job."""
+
+
+class CachedPredictor:
+    """Answers from the response cache only: it holds no provider, so it can make no API
+    call. For re-scoring saved predictions against other labels (`cidoc eval --labels`)."""
+
+    def __init__(
+        self,
+        model: str,
+        prompt: Prompt,
+        cache: ResponseCache,
+        token_budget: int,
+        agent: AgentSetup | None = None,
+        open_db: Callable[[], sqlite3.Connection] | None = None,
+    ) -> None:
+        if agent is not None and open_db is None:
+            raise ValueError("an agent CachedPredictor needs open_db for the run context")
+        self.model = model
+        self.prompt = prompt
+        self.cache = cache
+        self.token_budget = token_budget
+        self.agent = agent
+        self.open_db = open_db
+
+    @property
+    def name(self) -> str:
+        return self.model
+
+    def _key(self, source: AnalysisInput) -> str:
+        log = preprocess(source.text, source.failed_steps, self.token_budget)
+        if self.agent is None:
+            return cache_key(self.prompt.version, log_hash(log), self.model)
+        if source.job_id is None or self.open_db is None:
+            raise InputError("the agent needs a stored job id")
+        ctx = job_context(source.job_id, source.text, self.open_db)
+        return agent_cache_key(self.agent.prompt, log, ctx, self.model)
+
+    def cached(self, source: AnalysisInput) -> bool:
+        return self.cache.get(self._key(source)) is not None
+
+    def predict(self, source: AnalysisInput) -> AnalysisResult:
+        hit = self.cache.get(self._key(source))
+        if hit is None:
+            raise NotCachedError(f"no cached prediction from {self.model}")
+        return hit
 
 
 @dataclass(frozen=True)

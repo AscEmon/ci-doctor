@@ -86,6 +86,10 @@ def render_summary(console: Console, info: RunInfo, metrics: Metrics) -> None:
             ("items that used a tool", f"{pct(metrics.used_tools_rate)} of {metrics.agent_items}"),
             ("items that hit max_steps", str(metrics.hit_max_steps)),
         ]
+    if info.labels_file is not None:
+        rows.insert(1, ("labels", f"{info.labels_file} (cached predictions only)"))
+    if info.manifest is not None:
+        rows.insert(2 if info.labels_file else 1, ("manifest", info.manifest))
     for name, value in rows:
         headline.add_row(name, value)
     console.print(headline)

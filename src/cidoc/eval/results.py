@@ -47,6 +47,12 @@ class RunInfo:
     """Agent runs: the tools offered (for ablations)."""
     max_steps: int | None = None
     """Agent runs: the tool-call limit per item."""
+    labels_file: str | None = None
+    """The labels scored against when not labels.jsonl (`--labels`); None for labels.jsonl."""
+    manifest: str | None = None
+    """The sample manifest the jobs were restricted to (`--manifest`), if any."""
+    not_cached: list[int] = field(default_factory=list)
+    """`--labels` runs: jobs with no cached prediction, left out (no API calls are made)."""
 
 
 @dataclass(frozen=True)
