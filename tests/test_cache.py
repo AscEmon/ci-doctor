@@ -2,10 +2,14 @@ import json
 from dataclasses import replace
 from io import StringIO
 from pathlib import Path
+from typing import Any
 
 import pytest
 from rich.console import Console
 
+from cidoc.agent.context import RunContext
+from cidoc.agent.loop import agent_cache_key
+from cidoc.agent.prompt import build_agent_prompt
 from cidoc.analyze.analyzer import analyze_log
 from cidoc.analyze.cache import (
     ResponseCache,
@@ -17,6 +21,7 @@ from cidoc.analyze.display import render_usage
 from cidoc.analyze.preprocess import PreprocessedLog, preprocess
 from cidoc.analyze.prompt import Prompt, load_prompt
 from cidoc.analyze.usage import summarize
+from cidoc.annotator.cache import annotation_key
 from cidoc.llm.base import LLMError, Usage
 from cidoc.llm.pricing import Price
 from tests.fakes import VALID_DIAGNOSIS, ScriptedProvider, ok
@@ -208,3 +213,65 @@ def test_entries_cached_before_outputs_were_kept_still_load(cache: ResponseCache
 
     assert result.cached
     assert result.outputs == []
+
+
+# --- the exact model name is part of every response-cache key -------------------------
+
+
+class NamedProvider(ScriptedProvider):
+    """A ScriptedProvider reporting a chosen model name."""
+
+    def __init__(self, model: str, *responses: Any) -> None:
+        super().__init__(*responses)
+        self._model = model
+
+    @property
+    def model(self) -> str:
+        return self._model
+
+
+def test_same_job_and_prompt_with_two_models_never_share_an_entry(cache: ResponseCache) -> None:
+    model_a = NamedProvider("gemini-3.5-flash-lite", ok(VALID_DIAGNOSIS))
+    model_b = NamedProvider("gemini-3.8-flash", ok({**VALID_DIAGNOSIS, "category": "other"}))
+
+    first_a = analyze_cached(model_a, log(), PROMPT, cache)
+    first_b = analyze_cached(model_b, log(), PROMPT, cache)
+    again_a = analyze_cached(model_a, log(), PROMPT, cache)
+    again_b = analyze_cached(model_b, log(), PROMPT, cache)
+
+    assert not first_b.cached  # B never reads A's answer
+    assert len(model_a.calls) == len(model_b.calls) == 1
+    assert again_a.cached and again_b.cached
+    assert again_a.diagnosis is not None and again_a.diagnosis.category == "dart_compile"
+    assert again_b.diagnosis is not None and again_b.diagnosis.category == "other"
+    assert first_a.model != first_b.model
+    entries = [json.loads(p.read_text(encoding="utf-8")) for p in cache.directory.glob("*.json")]
+    assert sorted(e["model"] for e in entries) == ["gemini-3.5-flash-lite", "gemini-3.8-flash"]
+
+
+@pytest.mark.parametrize(
+    "other",
+    [
+        "gemini-3.5-flash",  # a prefix of the first
+        "Gemini-3.5-flash-lite",  # case only
+        "gemini-3.5-flash-lite ",  # trailing space
+        "models/gemini-3.5-flash-lite",  # API-style prefix
+    ],
+)
+def test_model_names_are_compared_exactly(other: str) -> None:
+    digest = log_hash(log())
+
+    assert cache_key("v1", digest, "gemini-3.5-flash-lite") != cache_key("v1", digest, other)
+
+
+def test_agent_and_annotator_keys_include_the_model_too() -> None:
+    agent_prompt = build_agent_prompt(
+        PROMPT, [], max_steps=4, max_input_tokens=50_000, cap_tokens=2_000
+    )
+    ctx = RunContext(job_id=1, repo="o/a", run_id=1, head_sha="abc")
+    a = agent_cache_key(agent_prompt, log(), ctx, "gemini-3.5-flash-lite")
+
+    assert a != agent_cache_key(agent_prompt, log(), ctx, "gemini-3.8-flash")
+    assert annotation_key("v1", 1, "qwen2.5:7b", 0, "d") != annotation_key(
+        "v1", 1, "qwen2.5:14b", 0, "d"
+    )
