@@ -17,6 +17,7 @@ def _gemini(settings: Settings, model: str | None) -> GeminiProvider:
         model=model or settings.cidoc_model,
         rpm=settings.cidoc_rpm,
         api_key=require_gemini_key(settings),
+        timeout_s=settings.cidoc_request_timeout,
     )
 
 
@@ -41,7 +42,10 @@ def create_provider(
     claude-cli:<model> is the local Claude Code CLI, whatever `provider` says."""
     if model and is_claude_cli_model(model):
         return ClaudeCliProvider(
-            cli_model(model), rpm=settings.cidoc_rpm, binary=settings.cidoc_claude_bin
+            cli_model(model),
+            rpm=settings.cidoc_rpm,
+            binary=settings.cidoc_claude_bin,
+            timeout_s=settings.cidoc_request_timeout,
         )
     if provider == "oai":
         return _oai(settings, model)

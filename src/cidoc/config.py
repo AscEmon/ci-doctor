@@ -37,6 +37,9 @@ class Settings(BaseSettings):
     cidoc_model: str = DEFAULT_MODEL
     cidoc_rpm: PositiveInt = 10
     """Requests per minute sent to the LLM API."""
+    cidoc_request_timeout: PositiveFloat = 120.0
+    """Seconds one Gemini or claude-cli request may take before it is abandoned (and
+    retried like a 5xx), so a request can never hang forever."""
     cidoc_claude_bin: str = "claude"
     """The Claude Code CLI used by --model claude-cli:<model>."""
     cidoc_token_budget: PositiveInt = DEFAULT_TOKEN_BUDGET

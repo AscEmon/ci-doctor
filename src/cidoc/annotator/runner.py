@@ -22,7 +22,7 @@ from cidoc.annotator.request import InvalidAnnotationError, parse_annotation, re
 from cidoc.annotator.schema import Annotation
 from cidoc.labeling.labels import LABELS_FILENAME, Label, annotator_filename, load_labels
 from cidoc.labeling.session import Candidate
-from cidoc.llm.base import LLMError, LLMProvider, StructuredResponse
+from cidoc.llm.base import LLMError, LLMProvider, StructuredResponse, UsageLimitError
 from cidoc.llm.openai_compat import PromptTruncatedError
 
 LLM_PREFIX = "llm-"
@@ -401,8 +401,9 @@ def run_annotation(
 ) -> RunSummary:
     """Annotate each task `repeats` times (repeat 0 first), skipping pairs already written.
 
-    An API error is recorded and the run goes on; BudgetExceededError stops it, and so
-    does ContextCapError (before the answer that revealed the cap is written).
+    An API error is recorded and the run goes on; BudgetExceededError and UsageLimitError
+    (usage limit or daily quota used up) stop it, and so does ContextCapError (before
+    the answer that revealed the cap is written).
     `on_item(task, repeat, outcome)` reports progress.
     """
     guard_output_path(ctx.out_path, ctx.data_dir)
@@ -438,6 +439,8 @@ def run_annotation(
                     on_item(task, repeat, f"invalid: {exc}")
                 watch(exc.counted, expected)
                 continue
+            except UsageLimitError:
+                raise  # every later call would fail too: stop, labels so far are kept
             except LLMError as exc:
                 summary.failures.append(ItemFailure(job_id, repeat, str(exc), api_error=True))
                 if on_item:

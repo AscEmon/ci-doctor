@@ -20,8 +20,10 @@ Python callables, so the SDK never runs anything itself; AFC is disabled anyway.
 import re
 import time
 from collections.abc import Callable, Sequence
+from contextlib import suppress
 from typing import Any, Protocol
 
+import httpx
 from google import genai
 from google.genai import errors, types
 from pydantic import SecretStr
@@ -38,9 +40,23 @@ from cidoc.llm.base import (
     StructuredResponse,
     ToolCallResponse,
     Usage,
+    UsageLimitError,
     UserMessage,
 )
-from cidoc.llm.ratelimit import RateLimiter, call_with_backoff
+from cidoc.llm.ratelimit import (
+    DAILY_QUOTA_MESSAGE,
+    PER_DAY,
+    RateLimiter,
+    call_with_backoff,
+    limit_window,
+)
+
+DEFAULT_TIMEOUT_S = 120.0
+_TIMEOUTS: tuple[type[BaseException], ...] = (httpx.TimeoutException,)
+with suppress(ImportError):  # google-genai may use the httpx2 fork
+    import httpx2
+
+    _TIMEOUTS = (*_TIMEOUTS, httpx2.TimeoutException)
 
 _RETRY_INFO = "type.googleapis.com/google.rpc.RetryInfo"
 _DURATION = re.compile(r"^(\d+(?:\.\d+)?)s$")
@@ -74,6 +90,26 @@ def retry_delay(details: Any) -> float | None:
 
 # Retried with backoff. Anything else (400 INVALID_ARGUMENT, 403, 404, ...) is the
 # request's fault and fails at once.
+_QUOTA_FAILURE = "type.googleapis.com/google.rpc.QuotaFailure"
+
+
+def quota_ids(details: Any) -> list[str]:
+    """quotaId (or quotaMetric) of each google.rpc.QuotaFailure violation in an error body,
+    e.g. GenerateRequestsPerDayPerProjectPerModel-FreeTier: says which limit was hit."""
+    error = details.get("error", details) if isinstance(details, dict) else None
+    if not isinstance(error, dict):
+        return []
+    found = []
+    for item in error.get("details") or []:
+        if isinstance(item, dict) and item.get("@type") == _QUOTA_FAILURE:
+            for violation in item.get("violations") or []:
+                if isinstance(violation, dict):
+                    ident = violation.get("quotaId") or violation.get("quotaMetric")
+                    if ident:
+                        found.append(str(ident))
+    return found
+
+
 _RATE_LIMIT_CODES = frozenset({429})
 _RATE_LIMIT_STATUSES = frozenset({"RESOURCE_EXHAUSTED"})
 _SERVER_CODES = frozenset({500, 502, 503, 504})
@@ -101,13 +137,18 @@ class GeminiProvider:
         rpm: int,
         api_key: SecretStr | None = None,
         client: GeminiClient | None = None,
+        timeout_s: float = DEFAULT_TIMEOUT_S,
         clock: Callable[[], float] = time.monotonic,
         sleep: Callable[[float], None] = time.sleep,
     ) -> None:
         if client is None:
             if api_key is None:
                 raise ValueError("GeminiProvider needs an api_key or a client")
-            client = genai.Client(api_key=api_key.get_secret_value())
+            client = genai.Client(
+                api_key=api_key.get_secret_value(),
+                http_options=types.HttpOptions(timeout=int(timeout_s * 1000)),
+            )
+        self._timeout_s = timeout_s
         self._model = model
         self._client = client
         self._clock = clock
@@ -178,11 +219,22 @@ class GeminiProvider:
                 )
             except errors.APIError as e:
                 message = f"Gemini API error {e.code} {e.status}: {e.message}"
+                quotas = quota_ids(e.details)
+                if quotas:
+                    message += f" [quota: {', '.join(quotas)}]"
+                status = str(e.code) if e.code else str(e.status)
                 if _is_rate_limit(e):
-                    raise RateLimitedError(message, retry_delay(e.details)) from e
+                    if limit_window(message) == PER_DAY:
+                        detail = f" [quota: {', '.join(quotas)}]" if quotas else ""
+                        raise UsageLimitError(DAILY_QUOTA_MESSAGE + detail) from e
+                    raise RateLimitedError(message, retry_delay(e.details), status) from e
                 if _is_server_error(e):
-                    raise ServerUnavailableError(message, retry_delay(e.details)) from e
+                    raise ServerUnavailableError(message, retry_delay(e.details), status) from e
                 raise LLMError(message) from e
+            except _TIMEOUTS as e:
+                raise ServerUnavailableError(
+                    f"Gemini gave no answer within {self._timeout_s:.0f}s", status="timeout"
+                ) from e
             return response, self._clock() - start
 
         (response, latency), attempts = call_with_backoff(request, self._limiter, self._sleep)

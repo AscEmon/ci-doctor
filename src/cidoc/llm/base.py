@@ -141,11 +141,14 @@ class LLMError(RuntimeError):
 
 class TransientError(LLMError):
     """A failure worth retrying with backoff. `retry_after` is the delay the API asked
-    for, if any."""
+    for, if any; `status` what failed, for the retry line (e.g. "429", "503", "timeout")."""
 
-    def __init__(self, message: str, retry_after: float | None = None) -> None:
+    def __init__(
+        self, message: str, retry_after: float | None = None, status: str | None = None
+    ) -> None:
         super().__init__(message)
         self.retry_after = retry_after
+        self.status = status
 
 
 class RateLimitedError(TransientError):

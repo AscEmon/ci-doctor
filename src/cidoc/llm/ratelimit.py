@@ -1,5 +1,11 @@
-"""Client-side requests-per-minute limit and backoff on transient errors (429, 5xx)."""
+"""Client-side requests-per-minute limit and backoff on transient errors (429, 5xx).
 
+Every retry prints one line (to stderr): the attempt that failed, its status, the wait,
+and whether a rate limit looks per-minute or per-day from the error text.
+"""
+
+import re
+import sys
 import time
 from collections import deque
 from collections.abc import Callable
@@ -12,11 +18,40 @@ from tenacity import (
     wait_exponential,
 )
 
-from cidoc.llm.base import TransientError
+from cidoc.llm.base import RateLimitedError, TransientError
 
 WINDOW_S = 60.0
 MAX_ATTEMPTS = 5
 _exponential = wait_exponential(multiplier=1, min=1, max=60)
+
+PER_DAY = "per-day"
+PER_MINUTE = "per-minute"
+DAILY_QUOTA_MESSAGE = "daily quota reached; rerun later, finished items are cached"
+_PER_DAY = re.compile(r"per[ _-]?day|daily|\bRPD\b", re.I)
+_PER_MINUTE = re.compile(r"per[ _-]?minute|\bRPM\b|\bTPM\b", re.I)
+
+
+def limit_window(text: str) -> str | None:
+    """PER_DAY or PER_MINUTE as the error text suggests (per-day wins), else None."""
+    if _PER_DAY.search(text):
+        return PER_DAY
+    if _PER_MINUTE.search(text):
+        return PER_MINUTE
+    return None
+
+
+def retry_line(attempt: int, max_attempts: int, exc: BaseException | None, wait: float) -> str:
+    """One line about a retry, e.g. "attempt 1/5 failed: 429, waiting 12s; looks per-minute"."""
+    status = getattr(exc, "status", None) or type(exc).__name__
+    line = f"attempt {attempt}/{max_attempts} failed: {status}, waiting {wait:.0f}s"
+    if isinstance(exc, RateLimitedError):
+        window = limit_window(str(exc))
+        line += f"; limit looks {window}" if window else "; limit window unknown"
+    return line
+
+
+def print_to_stderr(line: str) -> None:
+    print(line, file=sys.stderr, flush=True)
 
 
 class RateLimiter:
@@ -61,10 +96,12 @@ def call_with_backoff[T](
     limiter: RateLimiter,
     sleep: Callable[[float], None] = time.sleep,
     max_attempts: int = MAX_ATTEMPTS,
+    notify: Callable[[str], None] = print_to_stderr,
 ) -> tuple[T, int]:
     """Call `fn` within the rate limit, retrying TransientError. Returns (result, attempts).
 
     Other errors propagate at once; after `max_attempts` the last TransientError does.
+    Before each wait, `notify` gets one retry_line.
     """
     attempts = 0
 
@@ -80,5 +117,13 @@ def call_with_backoff[T](
         wait=backoff_wait,
         sleep=sleep,
         reraise=True,
+        before_sleep=lambda state: notify(
+            retry_line(
+                state.attempt_number,
+                max_attempts,
+                state.outcome.exception() if state.outcome else None,
+                state.next_action.sleep if state.next_action else 0.0,
+            )
+        ),
     )
     return retrying(attempt), attempts

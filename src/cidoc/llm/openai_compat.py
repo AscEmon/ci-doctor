@@ -269,7 +269,7 @@ class OpenAICompatibleProvider:
             try:
                 response = self._client.post(self._url, json=body, headers=self._headers)
             except httpx.TimeoutException as exc:
-                raise TransientError(f"timed out calling {self._url}") from exc
+                raise TransientError(f"timed out calling {self._url}", status="timeout") from exc
             except httpx.TransportError as exc:
                 raise LLMError(f"could not connect to {self._url}: {exc}") from exc
             latency = self._clock() - start
@@ -284,9 +284,9 @@ class OpenAICompatibleProvider:
                 return data, latency
             message = f"OpenAI-compatible API error {status}: {_body_snippet(response)}"
             if status == 429:
-                raise RateLimitedError(message, _retry_after(response))
+                raise RateLimitedError(message, _retry_after(response), str(status))
             if status in _SERVER_CODES:
-                raise ServerUnavailableError(message, _retry_after(response))
+                raise ServerUnavailableError(message, _retry_after(response), str(status))
             if (
                 status in (400, 422)
                 and response_format.get("type") == "json_schema"

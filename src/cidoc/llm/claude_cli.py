@@ -134,9 +134,9 @@ def classify_error(data: Mapping[str, Any] | None, stderr: str) -> LLMError:
     if _USAGE_LIMIT.search(text):
         return UsageLimitError(USAGE_LIMIT_MESSAGE)
     if status == 429:
-        return RateLimitedError(message)
+        return RateLimitedError(message, status="429")
     if status is not None and status >= 500:
-        return ServerUnavailableError(message)
+        return ServerUnavailableError(message, status=str(status))
     return LLMError(message)
 
 
@@ -214,7 +214,7 @@ class ClaudeCliProvider:
             raise LLMError(f"claude CLI not found: {self._binary}") from None
         except subprocess.TimeoutExpired:
             raise ServerUnavailableError(
-                f"claude CLI gave no answer within {self._timeout_s:.0f}s"
+                f"claude CLI gave no answer within {self._timeout_s:.0f}s", status="timeout"
             ) from None
 
     def generate_structured(

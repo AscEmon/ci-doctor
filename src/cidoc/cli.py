@@ -2209,7 +2209,7 @@ def annotate_llm(
 
         try:
             summary = run_annotation(ctx, tasks, repeats, progress)
-        except BudgetExceededError as exc:
+        except (BudgetExceededError, UsageLimitError) as exc:
             console.print(Text(f"Stopped: {exc}. Labels so far are kept.", style="yellow"))
             raise typer.Exit(1) from None
         except ContextCapError as exc:
