@@ -15,7 +15,15 @@ Isolation, because this is an evaluation (flags as listed by `claude --help`, 2.
 - --system-prompt replaces Claude Code's system prompt with the analyzer prompt
   (SYSTEM_PROMPT_METHOD records this);
 - --no-session-persistence and no --continue/--resume: one fresh session per call;
-- the log goes in on stdin, never in argv; the child gets no cidoc secrets in its env.
+- the log goes in on stdin, never in argv; the child gets no cidoc secrets in its env;
+- CLAUDE_CODE_DISABLE_ADVISOR_TOOL=1: without it the CLI attaches a server-side advisor
+  tool (claude-opus-5-5) that --tools "" does not remove. The variable is not in
+  `claude --help`; it was found in the 2.1.337 binary and checked in its debug log. As a
+  backstop, an answer is refused when the result shows any tool activity: more than one
+  turn, server tool use, or usage billed to a model other than the requested one.
+
+Not ours: the CLI still adds a fixed preamble of its own (~900 input tokens on 2.1.337,
+the same for every call, cwd and model); SYSTEM_PROMPT_METHOD says so in run files.
 
 --json-schema is not used: the CLI implements it with an internal tool call. The JSON is
 asked for in the message and validated by the analyzer (pydantic, one retry).
@@ -43,9 +51,12 @@ from cidoc.llm.ratelimit import RateLimiter, call_with_backoff
 
 PROVIDER = "claude-cli"
 MODEL_PREFIX = f"{PROVIDER}:"
-SYSTEM_PROMPT_METHOD = "system-prompt-flag"
-"""How the analyzer prompt reaches the model: `claude --system-prompt` replaces the
-default system prompt (not appended, not sent in the user message)."""
+SYSTEM_PROMPT_METHOD = "system-prompt-flag; the CLI adds a fixed preamble of its own"
+"""How the analyzer prompt reaches the model: `claude --system-prompt` replaces Claude
+Code's system prompt (not appended, not sent in the user message), but the CLI still
+sends a fixed preamble of its own that cannot be removed or inspected from here."""
+ISOLATION_ENV = {"CLAUDE_CODE_DISABLE_ADVISOR_TOOL": "1"}
+"""Set on every call: no server-side advisor tool."""
 DEFAULT_TIMEOUT_S = 300.0
 EMPTY_MCP_CONFIG = '{"mcpServers":{}}'
 USAGE_LIMIT_MESSAGE = "usage limit reached; rerun later, finished items are cached"
@@ -98,12 +109,34 @@ def cli_command(binary: str, model: str, system: str) -> list[str]:
 
 
 def child_env(env: Mapping[str, str]) -> dict[str, str]:
-    """The parent environment without cidoc's own settings and secrets."""
-    return {
+    """The parent environment without cidoc's own settings and secrets, plus ISOLATION_ENV."""
+    kept = {
         k: v
         for k, v in env.items()
         if k not in SECRET_ENV_NAMES and not k.startswith(SECRET_ENV_PREFIXES)
     }
+    return {**kept, **ISOLATION_ENV}
+
+
+def tool_activity(data: Mapping[str, Any], model: str) -> str | None:
+    """Why a result shows tool use (none is allowed), or None.
+
+    Signals in the CLI's JSON result: more than one turn; server tool use counted in
+    usage; tokens billed to a model other than `model` (an advisor or subagent).
+    """
+    turns = data.get("num_turns")
+    if isinstance(turns, int) and turns != 1:
+        return f"{turns} turns (expected 1: no tools)"
+    usage = data.get("usage") or {}
+    server = usage.get("server_tool_use") if isinstance(usage, dict) else None
+    if isinstance(server, dict) and any(v for v in server.values() if isinstance(v, int)):
+        return f"server tool use {server}"
+    served = data.get("modelUsage")
+    if isinstance(served, dict) and served:
+        others = sorted(name for name in served if name != model)
+        if others:
+            return f"usage billed to {', '.join(others)}, not only {model}"
+    return None
 
 
 def fresh_workdir(forbidden: Path) -> tempfile.TemporaryDirectory[str]:
@@ -236,9 +269,9 @@ class ClaudeCliProvider:
                 raise classify_error(None, proc.stderr or proc.stdout)
             if data.get("is_error") or proc.returncode != 0:
                 raise classify_error(data, proc.stderr)
-            served = data.get("modelUsage")
-            if isinstance(served, dict) and served and self._model not in served:
-                raise LLMError(f"claude CLI answered with {', '.join(served)}, not {self._model}")
+            activity = tool_activity(data, self._model)
+            if activity is not None:
+                raise LLMError(f"claude CLI answer refused, tool activity: {activity}")
             return data, latency
 
         (data, latency), attempts = call_with_backoff(request, self._limiter, self._sleep)

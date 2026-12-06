@@ -63,8 +63,9 @@ base = {{"type": "result", "session_id": "s", "usage": {{"input_tokens": 3,
         "cache_creation_input_tokens": 100, "cache_read_input_tokens": 0, "output_tokens": 40}},
         "modelUsage": {{answer.get("served", model): {{}}}}}}
 if kind == "ok":
-    print(json.dumps({{**base, "subtype": "success", "is_error": False,
-                      "stop_reason": "end_turn", "result": answer["text"]}}))
+    print(json.dumps({{**base, "subtype": "success", "is_error": False, "num_turns": 1,
+                      "stop_reason": "end_turn", "result": answer["text"],
+                      **answer.get("extra", {{}})}}))
 else:
     print(json.dumps({{**base, "subtype": "error", "is_error": True,
                       "api_error_status": answer.get("status"), "result": answer["text"]}}))
@@ -250,8 +251,55 @@ def test_a_plain_429_or_5xx_is_retried(fake: dict[str, Path]) -> None:
 def test_an_answer_from_another_model_is_refused(fake: dict[str, Path]) -> None:
     answers(fake, {**ok(), "served": "claude-haiku-5-5"})
 
-    with pytest.raises(LLMError, match="answered with claude-haiku-5-5"):
+    with pytest.raises(LLMError, match="billed to claude-haiku-5-5"):
         provider(fake).generate_structured("S", "u", {"type": "object"})
+
+
+def test_the_advisor_tool_is_disabled_for_every_call(fake: dict[str, Path]) -> None:
+    provider(fake).generate_structured("S", "u", {"type": "object"})
+
+    assert "CLAUDE_CODE_DISABLE_ADVISOR_TOOL" in calls(fake)[0]["env"]
+
+
+@pytest.mark.parametrize(
+    ("extra", "reason"),
+    [
+        # an advisor consulted: tokens billed to a second model
+        ({"modelUsage": {"claude-opus-5-5": {}, "claude-sonnet-5-5": {}}}, "usage billed to"),
+        ({"num_turns": 2}, "2 turns"),
+        (
+            {
+                "usage": {
+                    "input_tokens": 3,
+                    "output_tokens": 4,
+                    "server_tool_use": {"advisor_requests": 1},
+                }
+            },
+            "server tool use",
+        ),
+    ],
+)
+def test_any_tool_activity_refuses_the_answer(
+    fake: dict[str, Path], extra: dict[str, Any], reason: str
+) -> None:
+    answers(fake, {**ok(), "extra": extra})
+
+    with pytest.raises(LLMError, match=f"tool activity: {reason}"):
+        provider(fake).generate_structured("S", "u", {"type": "object"})
+
+
+def test_a_refused_answer_is_not_cached(fake: dict[str, Path], tmp_path: Path) -> None:
+    cache = ResponseCache.in_data_dir(tmp_path / "data")
+    answers(fake, {**ok(), "extra": {"num_turns": 3}})
+
+    with pytest.raises(LLMError):
+        analyze_cached(provider(fake), log(), PROMPT, cache)
+
+    assert not list(cache.directory.glob("*.json"))
+
+
+def test_run_files_say_the_cli_adds_its_own_preamble() -> None:
+    assert "preamble" in SYSTEM_PROMPT_METHOD
 
 
 def test_missing_binary_is_an_llm_error(tmp_path: Path) -> None:
