@@ -1,5 +1,8 @@
 # CI Doctor for Mobile
 
+[![CI](https://github.com/AscEmon/ci-doctor/actions/workflows/ci.yml/badge.svg)](https://github.com/AscEmon/ci-doctor/actions/workflows/ci.yml)
+![Python 3.12](https://img.shields.io/badge/python-3.12-blue)
+
 **An LLM-based tool that diagnoses failed CI builds in Flutter, Android and iOS projects, evaluated
 on a human-labeled dataset of real GitHub Actions failures.**
 
