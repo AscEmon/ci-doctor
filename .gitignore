@@ -20,3 +20,6 @@ wheels/
 !.env.example
 data/
 *.log
+
+# Frozen-label audit trail must be committed
+!docs/frozen/changes.log
