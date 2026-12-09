@@ -237,6 +237,9 @@ def test_ordinary_log_lines_untouched(line: str) -> None:
         f"{TS}  POCKETBASE_ENCRYPTION_KEY: {RANDOM_32}",
         f"export STRIPE_WEBHOOK_SECRET='{RANDOM_32[:20]}'",
         "API_TOKEN=release-candidate-build-number",  # low entropy, but the name says secret
+        # CACHE in the name only exempts *_KEY names; secrets and tokens still mask.
+        f"CACHE_SECRET={RANDOM_32[:20]}",
+        f"CACHE_SERVER_TOKEN={RANDOM_32[:20]}",
         f"DB_PASSWORD={RANDOM_32[: MIN_SECRET_LENGTH - 1]}",
     ],
 )
@@ -270,7 +273,7 @@ def test_supabase_key_in_env_assignment_counted_once() -> None:
         f"{TS}  cache-key: flutter-linux-stable-3.24.3-x64-8f14e45fceea167a5a",
         f"{TS}  restore-keys: Linux-gradle-5f3c2a1b9e8d7c6b5a4f3e2d1c0b9a8f",
         f"{TS}Cache not found for keys: Linux-gradle-5f3c2a1b9e8d7c6b5a4f3e2d1c0b9a8f7e6d",
-        # Upper-case cache key names are cache ids, not secrets.
+        # Upper-case *CACHE*_KEY names are cache ids, not secrets.
         f"{TS}  PUB_CACHE_KEY: Linux-pub-8f14e45fceea167a5a36dedd4bea2543",
         # Paths, references, short and masked values.
         "SIGNING_KEY=/home/runner/work/app/android/upload-keystore.jks",

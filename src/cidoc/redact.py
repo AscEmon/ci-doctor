@@ -13,7 +13,7 @@ names, cache keys and build flags far more often than secrets.
 env_key_assignment is narrower in name and looser in value: an UPPER_SNAKE env
 name ending in _KEY, _SECRET, _TOKEN or _PASSWORD (POCKETBASE_ENCRYPTION_KEY=...)
 masks any 16+ char value without spaces that is not a path. Lowercase names
-(actions/cache "key:", "restore-keys:") never match, nor do *CACHE* names.
+(actions/cache "key:", "restore-keys:") never match, nor do *CACHE*_KEY names.
 """
 
 import math
@@ -166,8 +166,11 @@ def is_env_key_value(value: str) -> bool:
 
 
 def _is_excluded_env_name(prefix: str) -> bool:
-    # Cache keys (PUB_CACHE_KEY, CACHE_KEY) hold hash-suffixed cache ids.
-    return _is_excluded_name(prefix) or "CACHE" in prefix
+    # Cache keys (PUB_CACHE_KEY) hold hash-suffixed cache ids. Only *CACHE*_KEY names
+    # are skipped: CACHE_SECRET or CACHE_SERVER_TOKEN are still credentials.
+    name = re.match(r"[A-Z0-9_]*", prefix)
+    is_cache_key = name is not None and "CACHE" in name[0] and name[0].endswith("_KEY")
+    return _is_excluded_name(prefix) or is_cache_key
 
 
 @dataclass(frozen=True)
