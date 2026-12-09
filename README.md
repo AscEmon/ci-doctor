@@ -93,6 +93,27 @@ second annotator's, 1 new label, 2 skipped).
 7. **Reliability:** a blind second annotator, two LLM annotators from a different model family, and
    a joint adjudication session ([annotation protocol](docs/ANNOTATION_PROTOCOL.md)).
 
+### Secret redaction
+
+Logs are redacted before they touch disk (`src/cidoc/redact.py`); each stored log records the
+`REDACTOR_VERSION` it was redacted with. Vendor rules mask known token formats (GitHub, AWS,
+`sk-`, JWT, private-key blocks, and Supabase `sb_publishable_` / `sb_secret_` keys).
+`assignment_secret` masks random-looking values assigned to a secret-sounding name.
+`env_key_assignment` masks the value (never the name) of an UPPER_SNAKE env var ending in `_KEY`,
+`_SECRET`, `_TOKEN` or `_PASSWORD`, e.g. `POCKETBASE_ENCRYPTION_KEY=[REDACTED:env_key_assignment]`,
+when it has 16+ characters and no spaces. It skips lowercase names (actions/cache `key:`,
+`restore-keys:`), `*CACHE*_KEY` names, file paths and `$VAR` references.
+
+When the rules change, re-redact stored logs offline (no refetch):
+
+```sh
+uv run cidoc mine reredact           # dry run: new masks per rule and masked example lines
+uv run cidoc mine reredact --apply   # rewrite the logs and update the DB rows
+```
+
+Line numbers never change, since labels cite them as evidence: a log whose line count would change
+is left untouched and reported as an error.
+
 ## Repository layout
 
 | Path                          | Contents                                                                            |
@@ -131,6 +152,7 @@ Reproduce the experiments (requires tokens; `data/` is local and gitignored):
 ```sh
 # data and labels
 uv run cidoc mine discover && uv run cidoc mine runs
+uv run cidoc mine reredact --apply   # after a redactor rule change
 uv run cidoc label
 
 # diagnosis on the held-out test set
