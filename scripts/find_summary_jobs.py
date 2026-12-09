@@ -19,7 +19,8 @@ CAUSE = re.compile(
 )
 # Job names typical of summary jobs (wider than the miner's filter on purpose).
 NAME = re.compile(
-    r"result|success|green|gate|summary|status|check[-_ ]?all|all[-_ ]?checks|conclusion|ci[-_ ]?done",
+    r"result|success|green|gate|summary|status|check[-_ ]?all|all[-_ ]?checks"
+    r"|conclusion|ci[-_ ]?done",
     re.IGNORECASE,
 )
 
@@ -49,7 +50,9 @@ for job_id, row in labels.items():
     if NAME.search(job_name):
         reasons.append("job name")
     if reasons:
-        hits.append((job_id, row["category"], job_name, ", ".join(reasons), row.get("root_cause", "")))
+        hits.append(
+            (job_id, row["category"], job_name, ", ".join(reasons), row.get("root_cause", ""))
+        )
 
 print(f"{len(labels)} test2 labels checked; {len(hits)} look like summary jobs:\n")
 for job_id, cat, name, why, cause in hits:

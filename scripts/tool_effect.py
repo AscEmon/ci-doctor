@@ -31,6 +31,9 @@ for job, x in a.items():
         continue
     kind = "fixed" if rb else "broke"
     rows[kind][0 if y["tools"] else 1] += 1
-    print(f"{job}  {kind:5}  gold={x['gold']:22} A={x['pred']!s:22} B={y['pred']!s:22} B tools={y['tools']}")
+    print(
+        f"{job}  {kind:5}  gold={x['gold']:22} A={x['pred']!s:22}"
+        f" B={y['pred']!s:22} B tools={y['tools']}"
+    )
 for kind, (w, wo) in rows.items():
     print(f"{kind}: {w} with tool calls, {wo} without")
