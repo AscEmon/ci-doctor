@@ -1,6 +1,7 @@
 import pytest
 
 from cidoc.redact import (
+    MIN_ENV_KEY_LENGTH,
     MIN_SECRET_ENTROPY,
     MIN_SECRET_LENGTH,
     looks_like_path,
@@ -29,6 +30,8 @@ RANDOM_32 = "Xq7" + "Lm2Rp9Tv4Wz8Kd3Hn6Bc1Gs5Jf0Ya"
 RANDOM_40 = "Pn4" + "Vs8Ld1Gk6Ry3Zw9Bt2Mh7Qc5Fx0Je4Ua8Ko3Wi6"
 # Base64-shaped, with '/' and '+' mid-value like AWS secret access keys.
 RANDOM_B64_SLASH = "wJal" + "rXUtnFEMI/K7MDENG/bPxRfiCYzEXAMPLEKEY+9q"
+FAKE_SB_PUBLISHABLE = "sb" + "_publishable_" + ALNUM[:31]
+FAKE_SB_SECRET = "sb" + "_secret_" + ALNUM[:31]
 TS = "2026-10-01T12:00:00.1234567Z "
 
 
@@ -41,6 +44,8 @@ TS = "2026-10-01T12:00:00.1234567Z "
         (FAKE_SK, "sk_key"),
         (FAKE_AKIA, "aws_access_key"),
         (FAKE_JWT, "jwt"),
+        (FAKE_SB_PUBLISHABLE, "supabase_key"),
+        (FAKE_SB_SECRET, "supabase_key"),
     ],
 )
 def test_token_formats_masked(secret: str, kind: str) -> None:
@@ -153,9 +158,7 @@ AUDIT_FALSE_POSITIVES = [
     f"{TS}export INFOPLIST_KEY_NSCameraUsageDescription=Scan_QR_codes_to_pay_merchants",
     f"{TS}export INFOPLIST_KEY_API_TOKEN_USAGE={RANDOM_32}",
     f"{TS}flutter build ipa -dShorebirdPublicKey={RANDOM_40}",
-    # Public / publishable / bare keys are not secrets by design.
-    f"SUPABASE_PUBLISHABLE_KEY: sb_publishable_{RANDOM_32}",
-    f"PUBLIC_KEY={RANDOM_40}",
+    # Bare and camelCase keys are not env assignments.
     f"KEY={RANDOM_40}",
     f"SymmetricKey: {RANDOM_32}",
 ]
@@ -174,9 +177,10 @@ def test_audit_false_positives_untouched(line: str) -> None:
     [
         "API_TOKEN=***",
         "client_secret: ***",
-        f"API_TOKEN={RANDOM_32[: MIN_SECRET_LENGTH - 1]}",  # one char too short
-        "API_TOKEN=" + "ab" * 20,  # long, low entropy
-        "API_TOKEN=release-candidate-build-number",  # slug: below 4.0 bits/char
+        # Lowercase names: env_key_assignment (UPPER_SNAKE only) masks the uppercase forms.
+        f"api_token={RANDOM_32[: MIN_SECRET_LENGTH - 1]}",  # one char too short
+        "api_token=" + "ab" * 20,  # long, low entropy
+        "api_token=release-candidate-build-number",  # slug: below 4.0 bits/char
         "API_TOKEN_FILE=/home/runner/work/app/secrets/api_token.txt",
         "CLIENT_SECRET_PATH=./android/app/client_secret_1234567890.json",
         "PASSWORD_URL=https://vault.example.com/v1/secret/data/payments-app",
@@ -223,9 +227,77 @@ def test_ordinary_log_lines_untouched(line: str) -> None:
     assert result.total == 0
 
 
+# --- env_key_assignment ----------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        f"POCKETBASE_ENCRYPTION_KEY={RANDOM_32[:16]}",
+        f"{TS}  POCKETBASE_ENCRYPTION_KEY: {RANDOM_32}",
+        f"export STRIPE_WEBHOOK_SECRET='{RANDOM_32[:20]}'",
+        "API_TOKEN=release-candidate-build-number",  # low entropy, but the name says secret
+        f"DB_PASSWORD={RANDOM_32[: MIN_SECRET_LENGTH - 1]}",
+    ],
+)
+def test_env_key_assignment_masks_value_keeps_name(line: str) -> None:
+    result = redact(line)
+
+    name = line.split("=")[0].split(":")[0] if "=" in line else line.rsplit(":", 1)[0]
+    assert result.counts == {"env_key_assignment": 1}
+    assert result.text.startswith(name)
+    assert result.text.rstrip("'").endswith("[REDACTED:env_key_assignment]")
+
+
+def test_env_key_assignment_exact_output() -> None:
+    result = redact(f"POCKETBASE_ENCRYPTION_KEY={RANDOM_32}")
+
+    assert result.text == "POCKETBASE_ENCRYPTION_KEY=[REDACTED:env_key_assignment]"
+
+
+def test_supabase_key_in_env_assignment_counted_once() -> None:
+    result = redact(f"SUPABASE_PUBLISHABLE_KEY: {FAKE_SB_PUBLISHABLE}")
+
+    assert result.text == "SUPABASE_PUBLISHABLE_KEY: [REDACTED:supabase_key]"
+    assert result.counts == {"supabase_key": 1}
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        # actions/cache output: lowercase names.
+        f"{TS}  key: Linux-pub-8f14e45fceea167a5a36dedd4bea2543a1b2c3d4",
+        f"{TS}  cache-key: flutter-linux-stable-3.24.3-x64-8f14e45fceea167a5a",
+        f"{TS}  restore-keys: Linux-gradle-5f3c2a1b9e8d7c6b5a4f3e2d1c0b9a8f",
+        f"{TS}Cache not found for keys: Linux-gradle-5f3c2a1b9e8d7c6b5a4f3e2d1c0b9a8f7e6d",
+        # Upper-case cache key names are cache ids, not secrets.
+        f"{TS}  PUB_CACHE_KEY: Linux-pub-8f14e45fceea167a5a36dedd4bea2543",
+        # Paths, references, short and masked values.
+        "SIGNING_KEY=/home/runner/work/app/android/upload-keystore.jks",
+        "SERVICE_ACCOUNT_KEY=./android/app/service-account-prod.json",
+        "UPLOAD_KEY=$ANDROID_UPLOAD_KEY_BASE64_VALUE",
+        f"POCKETBASE_ENCRYPTION_KEY={RANDOM_32[: MIN_ENV_KEY_LENGTH - 1]}",
+        "POCKETBASE_ENCRYPTION_KEY=***",
+        "APP_SECRET: ${{ secrets.APP_SECRET }}",
+        # Gradle / Flutter lines with long hashes.
+        f"{TS}> Task :app:compileReleaseKotlin FROM-CACHE "
+        "key=8f14e45fceea167a5a36dedd4bea2543a1b2c3d4",
+        f"{TS}Flutter 3.24.3 • channel stable • revision 2663184aa7 • "
+        "Engine • revision 36335019a8b1f1f8e1c7a46f4a2b9e1d0c3f5a7b",
+        f"{TS}Downloading Dart SDK from Flutter engine 36335019a8b1f1f8e1c7a46f4a2b9e1d0c3f5a7b",
+    ],
+)
+def test_env_key_assignment_false_positives_untouched(line: str) -> None:
+    result = redact(line)
+
+    assert result.text == line
+    assert result.total == 0
+
+
 def test_thresholds() -> None:
     assert MIN_SECRET_LENGTH == 24
     assert MIN_SECRET_ENTROPY == 4.0
+    assert MIN_ENV_KEY_LENGTH == 16
     for value in (RANDOM_32, RANDOM_40, RANDOM_B64_SLASH):
         assert shannon_entropy(value) >= MIN_SECRET_ENTROPY
 
