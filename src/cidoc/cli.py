@@ -180,10 +180,12 @@ from cidoc.miner.refetch import (
     preview_refetch,
     refetch_logs,
 )
+from cidoc.miner.reredact import MAX_EXAMPLES, find_reredact_targets, reredact_logs
 from cidoc.miner.rules import RepoExcludes, load_repo_excludes
 from cidoc.miner.runs import FailedJob, mine_repo, repos_to_mine
 from cidoc.miner.seeds import SEED_FILENAME, add_seed_repos
 from cidoc.miner.stats import collect_stats, pct
+from cidoc.redact import REDACTOR_VERSION
 
 app = typer.Typer(
     help="ci-doctor: diagnose CI failures from GitHub Actions logs.", no_args_is_help=True
@@ -1094,6 +1096,60 @@ def mine_refetch(
     )
     if result.failed:
         console.print("[yellow]Failed logs are unchanged; rerun to retry them.[/yellow]")
+
+
+@mine_app.command("reredact")
+def mine_reredact(
+    apply: Annotated[
+        bool,
+        typer.Option(
+            "--apply/--dry-run",
+            help="Write the re-redacted logs and update the DB. Default: dry run.",
+        ),
+    ] = False,
+    examples: Annotated[
+        int, typer.Option(min=0, help="Masked example lines to show.")
+    ] = MAX_EXAMPLES,
+) -> None:
+    """Re-apply the current redactor to stored logs from older redactor versions (offline)."""
+    data_dir = get_settings().data_dir
+    conn = open_db()
+    try:
+        targets = find_reredact_targets(conn)
+        if not targets:
+            console.print(f"All stored logs are at redactor version {REDACTOR_VERSION}.")
+            return
+        result = reredact_logs(conn, data_dir, targets, apply=apply, max_examples=examples)
+    finally:
+        conn.close()
+
+    console.print(
+        f"{result.targets} logs below redactor version {REDACTOR_VERSION};"
+        f" {result.changed} have new masks."
+    )
+    if result.counts:
+        table = Table(title="New masks per rule")
+        table.add_column("rule")
+        table.add_column("redactions", justify="right")
+        for rule, n in result.counts.most_common():
+            table.add_row(rule, str(n))
+        console.print(table)
+    for ex in result.examples:
+        # Logs are untrusted text: print without markup so masks render literally.
+        console.print(
+            Text.assemble((f"  {ex.repo} job {ex.job_id} L{ex.line_no}: ", "dim"), ex.snippet)
+        )
+    for job_id, message in result.errors:
+        console.print(f"[red]error[/red] job {job_id}: {message}")
+    if apply:
+        done = result.targets - len(result.errors)
+        console.print(
+            f"Rewrote {result.written} logs; {done} rows now at version {REDACTOR_VERSION}."
+        )
+    else:
+        console.print("[dim]Dry run: nothing written. Rerun with --apply to write.[/dim]")
+    if result.errors:
+        raise typer.Exit(1)
 
 
 def run_refetch_preview(
